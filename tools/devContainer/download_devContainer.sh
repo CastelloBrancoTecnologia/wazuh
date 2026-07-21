@@ -7,7 +7,7 @@ readonly OLD_PWD=$(pwd)
 
 # Constants
 readonly TMP_DIR="/tmp/wazuh_devContainer_$$"  # Use PID for unique temp dir
-readonly REPO_DEV_DIR="src/engine/tools/devContainer"
+readonly REPO_DEV_DIR="tools/devContainer"
 readonly REPO_URL="https://github.com/wazuh/wazuh.git"
 readonly DEFAULT_BRANCH="main"
 
