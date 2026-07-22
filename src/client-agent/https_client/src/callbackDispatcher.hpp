@@ -49,6 +49,7 @@ class CallbackDispatcher final : public ICallbackSink
                     const std::string& payloadJson) override;
         void onConfigDownloaded(const std::string& configHash,
                                 std::shared_ptr<SpoolFile> file) override;
+        void onSyncResponse(const std::string& sessionId, int result, const std::string& body) override;
         void onStateChange(hc_conn_state_t state) override;
         void onBufferLevel(hc_buffer_level_t level) override;
 
