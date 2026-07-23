@@ -11,6 +11,7 @@ All notable changes to this project will be documented in this file.
 - Fixed a deadlock in `wazuh-analysisd` that stopped alert generation when the Active Response queue filled up. ([#37764](https://github.com/wazuh/wazuh/pull/37764))
 - Restricted the upgrade commands accepted from the agent message channel in Analysisd. ([#37745](https://github.com/wazuh/wazuh/pull/37745))
 - Added destination path validation when deleting rule and decoder files. ([#37838](https://github.com/wazuh/wazuh/pull/37838))
+- Fixed the `aws-s3` wodle failing to parse `discard_regex` (and `discard_field`) values that contain spaces. ([#37929](https://github.com/wazuh/wazuh/pull/37929))
 
 ### Agent
 
