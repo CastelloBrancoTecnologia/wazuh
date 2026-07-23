@@ -15,6 +15,7 @@
 - Added byte-based capacity limits to wazuh-manager-remoted. ([#37052](https://github.com/wazuh/wazuh/issues/37052))
 - Added default API role mappings for the indexer users wazuh-admin, wazuh-readonly and wazuh-demo. ([#37706](https://github.com/wazuh/wazuh/issues/37706))
 - Added a C++ worker-module bridge in `wazuh-manager-remoted`, letting the daemon launch a configurable C++ thread through a direct-linked `extern "C"` boundary.
+- Added memory backpressure to the `wazuh-manager-remoted` HTTPS server: a configurable global in-flight request-payload byte budget that sheds excess load with `429 Too Many Requests` instead of queueing it, plus a bounded max-connections limit; requests now flow through the pipeline as a shared reference whose lifetime restores the budget. ([#37732](https://github.com/wazuh/wazuh/issues/37732))
 
 #### Changed
 

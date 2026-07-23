@@ -102,8 +102,13 @@ namespace remoted::http
      *
      * Asynchronous by contract: the handler receives the request plus a responder
      * and is not required to have produced the response by the time it returns.
+     *
+     * The request is a shared_ptr<const> so a handler may retain it and let it
+     * travel across deferred queues/pipelines; keeping it alive also keeps the
+     * transport's in-flight byte reservation alive (released once the last owner --
+     * handler and responder -- drops it).
      */
-    using RouteHandler = std::function<void(const HttpRequest&, std::shared_ptr<IHttpResponder>)>;
+    using RouteHandler = std::function<void(std::shared_ptr<const HttpRequest>, std::shared_ptr<IHttpResponder>)>;
 
     /**
      * @brief Configuration for the HTTP(S) server, decoupled from the C ABI struct.
@@ -117,6 +122,10 @@ namespace remoted::http
         std::size_t ioThreads {2};                     ///< RESTinio/asio I/O threads (accept + read/write).
         std::size_t workerThreads {4};                 ///< Handler worker-pool size (blocking work offload).
         std::size_t maxBodySize {16U * 1024U * 1024U}; ///< Transport hard cap (backstop above the auth body limit).
+        /// Max in-flight (unprocessed) request payload bytes before new requests get 429. 0 disables the limit.
+        std::size_t maxInFlightBytes {256U * 1024U * 1024U};
+        /// Max simultaneous TCP connections (bounds the read-phase peak: maxParallelConnections * maxBodySize).
+        std::size_t maxParallelConnections {512};
     };
 
     /**

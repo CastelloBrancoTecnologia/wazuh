@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <ctime>
 #include <exception>
+#include <memory>
 #include <string>
 #include <utility>
 #include <variant>
@@ -99,17 +100,17 @@ namespace remoted::endpoints
         server.addRoute(
             method,
             path,
-            [middleware, methodStr, handler = std::move(handler)](const HttpRequest& request,
+            [middleware, methodStr, handler = std::move(handler)](std::shared_ptr<const HttpRequest> request,
                                                                   std::shared_ptr<IHttpResponder> responder)
             {
-                const std::string protocolVersion = headerValue(request.headers, "protocol-version");
-                const std::string authorization = headerValue(request.headers, "authorization");
+                const std::string protocolVersion = headerValue(request->headers, "protocol-version");
+                const std::string authorization = headerValue(request->headers, "authorization");
 
                 // Steps 1-5: protocol-version + Authorization + timestamp window + key + CMAC prefix.
                 auto begin = middleware->beginSession(protocolVersion,
                                                       authorization,
                                                       methodStr,
-                                                      request.target,
+                                                      request->target,
                                                       static_cast<std::int64_t>(std::time(nullptr)));
 
                 if (std::holds_alternative<remoted::auth::AuthError>(begin))
@@ -121,10 +122,10 @@ namespace remoted::endpoints
                 auto session = std::get<remoted::auth::AuthMiddleware::Session>(std::move(begin));
 
                 // Step 6: feed the exact body bytes (enforces the max-body cap).
-                if (!request.body.empty())
+                if (!request->body.empty())
                 {
-                    const auto bodyError =
-                        session.update(reinterpret_cast<const std::uint8_t*>(request.body.data()), request.body.size());
+                    const auto bodyError = session.update(reinterpret_cast<const std::uint8_t*>(request->body.data()),
+                                                          request->body.size());
                     if (bodyError != remoted::auth::AuthError::None)
                     {
                         responder->send(errorResponse(bodyError));
@@ -150,7 +151,11 @@ namespace remoted::endpoints
                 // the responder's send-once guarantee makes this 500 a no-op.
                 try
                 {
-                    handler(std::get<remoted::auth::AuthenticatedRequest>(finished), responder);
+                    // Hand the handler a shared_ptr<const> so it can retain the verified
+                    // request across deferred pipeline stages without copying the payload.
+                    auto authRequest = std::make_shared<const remoted::auth::AuthenticatedRequest>(
+                        std::get<remoted::auth::AuthenticatedRequest>(std::move(finished)));
+                    handler(std::move(authRequest), responder);
                 }
                 catch (const std::exception& e)
                 {

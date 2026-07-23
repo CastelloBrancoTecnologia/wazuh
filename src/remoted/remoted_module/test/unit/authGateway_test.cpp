@@ -48,7 +48,8 @@ namespace
                       const HttpRequest& request,
                       std::shared_ptr<IHttpResponder> responder)
         {
-            m_routes.at({method, path})(request, std::move(responder));
+            // The transport hands the handler a shared_ptr<const>; mirror that here.
+            m_routes.at({method, path})(std::make_shared<const HttpRequest>(request), std::move(responder));
         }
 
         bool hasRoute(Method method, const std::string& path) const
@@ -136,7 +137,7 @@ TEST(AuthGatewayTest, RegistersRouteOnTheServer)
         server,
         Method::Post,
         "/stateless",
-        [](const remoted::auth::AuthenticatedRequest&, std::shared_ptr<IHttpResponder> responder)
+        [](std::shared_ptr<const remoted::auth::AuthenticatedRequest>, std::shared_ptr<IHttpResponder> responder)
         { responder->send(HttpResponse {200, "", {}}); });
 
     EXPECT_TRUE(server.hasRoute(Method::Post, "/stateless"));
@@ -148,15 +149,15 @@ TEST(AuthGatewayTest, MissingProtocolVersionYields400AndSkipsHandler)
     auto gateway = makeGateway();
 
     bool handlerCalled = false;
-    gateway.addAuthenticatedRoute(
-        server,
-        Method::Post,
-        "/stateless",
-        [&handlerCalled](const remoted::auth::AuthenticatedRequest&, std::shared_ptr<IHttpResponder> responder)
-        {
-            handlerCalled = true;
-            responder->send(HttpResponse {200, "", {}});
-        });
+    gateway.addAuthenticatedRoute(server,
+                                  Method::Post,
+                                  "/stateless",
+                                  [&handlerCalled](std::shared_ptr<const remoted::auth::AuthenticatedRequest>,
+                                                   std::shared_ptr<IHttpResponder> responder)
+                                  {
+                                      handlerCalled = true;
+                                      responder->send(HttpResponse {200, "", {}});
+                                  });
 
     HttpRequest request;
     request.method = Method::Post;
@@ -177,15 +178,15 @@ TEST(AuthGatewayTest, MissingAuthorizationYields401AndSkipsHandler)
     auto gateway = makeGateway();
 
     bool handlerCalled = false;
-    gateway.addAuthenticatedRoute(
-        server,
-        Method::Post,
-        "/stateless",
-        [&handlerCalled](const remoted::auth::AuthenticatedRequest&, std::shared_ptr<IHttpResponder> responder)
-        {
-            handlerCalled = true;
-            responder->send(HttpResponse {200, "", {}});
-        });
+    gateway.addAuthenticatedRoute(server,
+                                  Method::Post,
+                                  "/stateless",
+                                  [&handlerCalled](std::shared_ptr<const remoted::auth::AuthenticatedRequest>,
+                                                   std::shared_ptr<IHttpResponder> responder)
+                                  {
+                                      handlerCalled = true;
+                                      responder->send(HttpResponse {200, "", {}});
+                                  });
 
     HttpRequest request;
     request.method = Method::Post;
@@ -209,7 +210,7 @@ TEST(AuthGatewayTest, HeaderLookupIsCaseInsensitive)
         server,
         Method::Post,
         "/stateless",
-        [](const remoted::auth::AuthenticatedRequest&, std::shared_ptr<IHttpResponder> responder)
+        [](std::shared_ptr<const remoted::auth::AuthenticatedRequest>, std::shared_ptr<IHttpResponder> responder)
         { responder->send(HttpResponse {200, "", {}}); });
 
     HttpRequest request;
@@ -231,15 +232,15 @@ TEST(AuthGatewayTest, ValidAuthReachesHandlerWithVerifiedRequest)
     auto gateway = makeGateway();
 
     std::string seenAgentId;
-    gateway.addAuthenticatedRoute(
-        server,
-        Method::Post,
-        "/stateless",
-        [&seenAgentId](const remoted::auth::AuthenticatedRequest& authReq, std::shared_ptr<IHttpResponder> responder)
-        {
-            seenAgentId = authReq.agentId;
-            responder->send(HttpResponse::json(200, R"({"ok":true})"));
-        });
+    gateway.addAuthenticatedRoute(server,
+                                  Method::Post,
+                                  "/stateless",
+                                  [&seenAgentId](std::shared_ptr<const remoted::auth::AuthenticatedRequest> authReq,
+                                                 std::shared_ptr<IHttpResponder> responder)
+                                  {
+                                      seenAgentId = authReq->agentId;
+                                      responder->send(HttpResponse::json(200, R"({"ok":true})"));
+                                  });
 
     const auto request = signedRequest("some-body");
     auto responder = std::make_shared<CapturingResponder>();
@@ -260,7 +261,7 @@ TEST(AuthGatewayTest, HandlerExceptionYields500)
         server,
         Method::Post,
         "/stateless",
-        [&handlerCalled](const remoted::auth::AuthenticatedRequest&, std::shared_ptr<IHttpResponder>)
+        [&handlerCalled](std::shared_ptr<const remoted::auth::AuthenticatedRequest>, std::shared_ptr<IHttpResponder>)
         {
             handlerCalled = true;
             throw std::runtime_error("boom"); // handler fails after auth succeeded

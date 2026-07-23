@@ -87,6 +87,7 @@ collapse to a **single generic `401`** so a client cannot tell which specific ch
 | Unsupported `protocol-version` | `400` | `Unsupported protocol-version` |
 | Missing / malformed `Authorization`, unknown agent, unusable key, expired or future timestamp, invalid MAC | `401` | `Invalid client authentication` |
 | Body exceeds the auth body limit (10 MiB) | `413` | `Request payload is too large` |
+| In-flight payload budget exhausted (server backpressure) | `429` | `Too many requests` |
 | Endpoint handler raised an unexpected error | `500` | `Internal server error` |
 
 > **Planned / not yet implemented:** H/E batch validation (`400 Invalid event batch`) and the
@@ -96,6 +97,10 @@ collapse to a **single generic `401`** so a client cannot tell which specific ch
 
 Requests larger than the 16 MiB transport cap are dropped at the TLS/HTTP layer (the connection is
 closed) before authentication runs, so they never receive a clean `413`.
+
+The server also bounds the total in-flight (unprocessed) request payload in memory. When that budget
+is exhausted, new requests are shed with `429` (and the connection is closed) instead of being
+queued — backpressure that keeps memory bounded under bursts. See the memory settings below.
 
 ## Endpoints
 
@@ -109,22 +114,32 @@ The machine-readable contract is published as OpenAPI — see the
 
 ## Configuration
 
-All settings resolve as **caller value (C-ABI struct) → environment variable → built-in default**.
-`remoted` currently leaves the C-ABI fields unset, so in practice values come from the environment
-or the defaults below.
+The transport/TLS settings resolve as **caller value (C-ABI struct) → environment variable →
+built-in default**; `remoted` leaves those C-ABI fields unset today, so in practice they come from
+the environment or the defaults below. The **memory-management** settings (`max_inflight_bytes`,
+`max_parallel_connections`) are driven by `remoted`'s config struct directly (→ built-in default
+when unset) and are deliberately **not** env-driven.
 
-| Setting | Default | Environment override |
+| Setting | Default | Source |
 |---|---|---|
-| Bind address | `127.0.0.1` | `WAZUH_REMOTED_HTTPS_ADDRESS` |
-| Port | `9443` | `WAZUH_REMOTED_HTTPS_PORT` |
-| I/O threads | `2` | `WAZUH_REMOTED_HTTPS_IO_THREADS` |
-| Handler worker threads | `4` | `WAZUH_REMOTED_HTTPS_WORKER_THREADS` |
-| Transport max body size | `16 MiB` | `WAZUH_REMOTED_HTTPS_MAX_BODY_SIZE` |
-| TLS certificate chain | `/etc/remoted-https/server.crt` | `WAZUH_REMOTED_HTTPS_CERTIFICATE` |
-| TLS private key | `/etc/remoted-https/server.key` | `WAZUH_REMOTED_HTTPS_PRIVATE_KEY` |
+| Bind address | `127.0.0.1` | env `WAZUH_REMOTED_HTTPS_ADDRESS` |
+| Port | `9443` | env `WAZUH_REMOTED_HTTPS_PORT` |
+| I/O threads | `2` | env `WAZUH_REMOTED_HTTPS_IO_THREADS` |
+| Handler worker threads | `4` | env `WAZUH_REMOTED_HTTPS_WORKER_THREADS` |
+| Transport max body size | `16 MiB` | env `WAZUH_REMOTED_HTTPS_MAX_BODY_SIZE` |
+| Max in-flight payload bytes (→ `429`) | `256 MiB` | remoted config `max_inflight_bytes` |
+| Max simultaneous connections | `512` | remoted config `max_parallel_connections` |
+| TLS certificate chain | `/etc/remoted-https/server.crt` | env `WAZUH_REMOTED_HTTPS_CERTIFICATE` |
+| TLS private key | `/etc/remoted-https/server.key` | env `WAZUH_REMOTED_HTTPS_PRIVATE_KEY` |
 
-> There is no `ossec.conf` (`<remote>`) setting for the HTTPS listener yet; configuration is
-> limited to the environment variables above and the certificate files on disk.
+The memory limits are a **layered** control: the transport max body size caps a single request's
+peak (RESTinio rejects an oversized `Content-Length` early by closing the connection), the max
+connections caps how many bodies can be read at once (peak ≈ max connections × max body size), and
+the in-flight byte budget caps the total of accepted-but-unprocessed payloads (→ `429`).
+
+> There is no `ossec.conf` (`<remote>`) setting for the HTTPS listener yet: the memory limits are
+> set by `remoted` in `secure.c`, while the transport/TLS knobs come from the environment variables
+> above and the certificate files on disk.
 
 ## Testing
 

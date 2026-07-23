@@ -31,7 +31,9 @@ namespace remoted::http
      *   - certificate   <- config.certificate_path | WAZUH_REMOTED_HTTPS_CERTIFICATE  | default
      *   - private key   <- config.private_key_path | WAZUH_REMOTED_HTTPS_PRIVATE_KEY  | default
      *   - bind address  <- WAZUH_REMOTED_HTTPS_ADDRESS | 127.0.0.1
-     *   - max body size <- WAZUH_REMOTED_HTTPS_MAX_BODY_SIZE | 2 MiB
+     *   - max body size <- WAZUH_REMOTED_HTTPS_MAX_BODY_SIZE | 16 MiB
+     *   - in-flight bytes <- config.max_inflight_bytes | 256 MiB   (remoted config, not env)
+     *   - max connections <- config.max_parallel_connections | 512 (remoted config, not env)
      *
      * @param config Configuration handed by remoted.
      * @return Resolved HttpServerConfig.

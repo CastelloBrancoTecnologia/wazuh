@@ -138,6 +138,16 @@ paths:
               examples:
                 payloadTooLarge:
                   value: { error: "Request payload is too large", code: 413 }
+        "429":
+          description: |
+            The server's in-flight request-payload budget is exhausted (too many/too large requests
+            are already being processed). This is backpressure: retry later. The connection is closed.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorResponse" }
+              examples:
+                tooManyRequests:
+                  value: { error: "Too many requests", code: 429 }
         "500":
           description: Unexpected internal error while handling the request.
           content:

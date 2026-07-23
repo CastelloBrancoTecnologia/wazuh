@@ -11,6 +11,7 @@
 
 #include "RestinioHttpServer.hpp"
 #include "httpServerFactory.hpp"
+#include "inFlightBudget.hpp"
 
 #include "loggerHelper.h"
 
@@ -35,12 +36,22 @@ namespace
 {
     constexpr auto HTTP_SERVER_LOGTAG {"wazuh-manager-remoted:http-server"};
 
+    // Fixed per-request memory charged on top of the body so that a flood of tiny-body
+    // requests still consumes the in-flight budget (headers map, neutral request struct,
+    // RESTinio handle bookkeeping). A coarse estimate on purpose.
+    constexpr std::size_t PER_REQUEST_OVERHEAD {4U * 1024U};
+
     namespace asio = restinio::asio_ns;
     namespace router = restinio::router;
 
     using Router = router::express_router_t<>;
 
-    using ServerTraits = restinio::tls_traits_t<restinio::asio_timer_manager_t, restinio::null_logger_t, Router>;
+    // Enable RESTinio's connection-count limiter so max_parallel_connections() is honored
+    // (the default noop limiter turns that setter into a compile-time error).
+    struct ServerTraits : public restinio::tls_traits_t<restinio::asio_timer_manager_t, restinio::null_logger_t, Router>
+    {
+        static constexpr bool use_connection_count_limiter = true;
+    };
 
     using ServerHandle = restinio::running_server_handle_t<ServerTraits>;
 
@@ -73,6 +84,8 @@ namespace
             case 403: return "Forbidden";
             case 404: return "Not Found";
             case 405: return "Method Not Allowed";
+            case 413: return "Payload Too Large";
+            case 429: return "Too Many Requests";
             case 500: return "Internal Server Error";
             case 503: return "Service Unavailable";
             default: return "Status";
@@ -121,17 +134,33 @@ namespace
     }
 
     /**
+     * @brief Everything that must live for a request's whole in-flight life.
+     *
+     * Bundles the neutral request view handed to the handler with the byte
+     * reservation that is released the instant this context is destroyed. Held via
+     * shared_ptr so it can travel across deferred pipeline stages and be co-owned by
+     * the responder; the byte budget is restored once the last owner drops it.
+     */
+    struct RequestContext
+    {
+        remoted::http::HttpRequest request;
+        remoted::http::InFlightBudget::Reservation reservation;
+    };
+
+    /**
      * @brief Deferred responder wrapping a RESTinio request handle.
      *
      * send() may be called from any thread and only the first call takes effect, so
      * a handler can hold the responder, do slow work off the I/O threads, and reply
-     * once it is done.
+     * once it is done. It co-owns the RequestContext so the request's byte
+     * reservation stays charged until the reply is actually delivered.
      */
     class RestinioResponder final : public remoted::http::IHttpResponder
     {
     public:
-        explicit RestinioResponder(restinio::request_handle_t request)
+        RestinioResponder(restinio::request_handle_t request, std::shared_ptr<RequestContext> context)
             : m_request {std::move(request)}
+            , m_context {std::move(context)}
         {
         }
 
@@ -160,6 +189,7 @@ namespace
 
     private:
         restinio::request_handle_t m_request;
+        std::shared_ptr<RequestContext> m_context; ///< Holds the byte reservation alive until the reply is sent.
         std::atomic_flag m_answered = ATOMIC_FLAG_INIT;
     };
 
@@ -183,6 +213,7 @@ namespace remoted::http
         HttpServerConfig m_config;
         ServerHandle m_server;
         std::unique_ptr<asio::thread_pool> m_workerPool;
+        std::unique_ptr<InFlightBudget> m_budget;
 
         std::unique_ptr<Router> buildRouter()
         {
@@ -191,21 +222,43 @@ namespace remoted::http
             for (const auto& route : m_routes)
             {
                 auto* pool = m_workerPool.get();
+                auto* budget = m_budget.get();
                 auto handler = route.handler;
                 const auto method = route.method;
 
                 requestRouter->add_handler(
                     toRestinioMethod(method),
                     route.path,
-                    [pool, handler, method](auto request, auto) -> restinio::request_handling_status_t
+                    [pool, budget, handler, method](auto request, auto) -> restinio::request_handling_status_t
                     {
+                        // Reserve the request's payload against the global in-flight budget
+                        // before doing anything else. If it's exhausted, shed load with 429
+                        // instead of letting the worker-pool queue grow without bound.
+                        auto reservation = budget->tryReserve(request->body().size() + PER_REQUEST_OVERHEAD);
+                        if (!reservation)
+                        {
+                            return request->create_response(restinio::status_too_many_requests())
+                                .append_header(restinio::http_field::content_type, "application/json")
+                                .set_body(R"({"error":"Too many requests","code":429})")
+                                .connection_close()
+                                .done();
+                        }
+
+                        // Bundle the neutral request with its reservation so the accounting
+                        // follows the request wherever it travels and is released once both
+                        // the handler's view and the responder drop it.
+                        auto context = std::make_shared<RequestContext>(
+                            RequestContext {makeHttpRequest(method, request), std::move(*reservation)});
+
                         // Hand the request off to a worker thread and free the I/O
                         // thread immediately (deferred response).
                         asio::post(*pool,
-                                   [handler, method, request = std::move(request)]() mutable
+                                   [handler, context, request = std::move(request)]() mutable
                                    {
-                                       auto responder = std::make_shared<RestinioResponder>(request);
-                                       handler(makeHttpRequest(method, request), std::move(responder));
+                                       auto responder =
+                                           std::make_shared<RestinioResponder>(std::move(request), context);
+                                       handler(std::shared_ptr<const HttpRequest>(context, &context->request),
+                                               std::move(responder));
                                    });
 
                         return restinio::request_accepted();
@@ -266,6 +319,19 @@ namespace remoted::http
 
         m_impl->m_workerPool = std::make_unique<asio::thread_pool>(config.workerThreads);
 
+        // In-flight byte budget. Clamp it to at least one max-size request (+overhead) so a
+        // misconfigured tiny value can't reject every request; 0 leaves the limit disabled.
+        std::size_t maxInFlight = config.maxInFlightBytes;
+        if (maxInFlight != 0 && maxInFlight < config.maxBodySize + PER_REQUEST_OVERHEAD)
+        {
+            LOGFN_WARN(m_impl->m_logFn,
+                       "Configured in-flight budget (%zu bytes) is below one max-size request; raising it to %zu.",
+                       maxInFlight,
+                       config.maxBodySize + PER_REQUEST_OVERHEAD);
+            maxInFlight = config.maxBodySize + PER_REQUEST_OVERHEAD;
+        }
+        m_impl->m_budget = std::make_unique<InFlightBudget>(maxInFlight);
+
         auto requestRouter = m_impl->buildRouter();
 
         restinio::server_settings_t<ServerTraits> settings;
@@ -286,6 +352,9 @@ namespace remoted::http
             .handle_request_timeout(std::chrono::seconds {30})
             .max_pipelined_requests(4)
             .concurrent_accepts_count(std::min<std::size_t>(config.ioThreads, 8))
+            // Bound simultaneous connections so the read-phase peak (bodies still being
+            // received, before they reach the in-flight budget) can't grow unbounded.
+            .max_parallel_connections(config.maxParallelConnections)
             .separate_accept_and_create_connect(true)
             .incoming_http_msg_limits(restinio::incoming_http_msg_limits_t {}
                                           .max_url_size(2048)
@@ -302,21 +371,25 @@ namespace remoted::http
         }
         catch (...)
         {
-            // Tear down the worker pool so a failed start leaves nothing running.
+            // Tear down the worker pool and budget so a failed start leaves nothing running.
             m_impl->m_workerPool->stop();
             m_impl->m_workerPool->join();
             m_impl->m_workerPool.reset();
+            m_impl->m_budget.reset();
             throw;
         }
 
         LOGFN_INFO(m_impl->m_logFn,
                    "HTTP server listening on https://%s:%u (%zu I/O thread(s), %zu worker thread(s), max body %zu "
-                   "bytes).",
+                   "bytes, in-flight budget %zu bytes%s, max %zu connection(s)).",
                    config.bindAddress.c_str(),
                    static_cast<unsigned int>(config.port),
                    config.ioThreads,
                    config.workerThreads,
-                   config.maxBodySize);
+                   config.maxBodySize,
+                   maxInFlight,
+                   maxInFlight == 0 ? " (disabled)" : "",
+                   config.maxParallelConnections);
     }
 
     void RestinioHttpServer::stop() noexcept

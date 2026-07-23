@@ -78,8 +78,37 @@ TEST(HttpServerConfigTest, DefaultsWhenEmpty)
     EXPECT_EQ(config.port, 9443);
     EXPECT_EQ(config.ioThreads, 2U);
     EXPECT_EQ(config.workerThreads, 4U);
+    EXPECT_EQ(config.maxInFlightBytes, 256U * 1024U * 1024U);
+    EXPECT_EQ(config.maxParallelConnections, 512U);
     EXPECT_EQ(config.certificatePath, "/etc/remoted-https/server.crt");
     EXPECT_EQ(config.privateKeyPath, "/etc/remoted-https/server.key");
+}
+
+TEST(HttpServerConfigTest, InFlightBytesStructWinsElseDefault)
+{
+    clearHttpEnvironment();
+
+    // remoted config field wins when positive.
+    auto raw = zeroedConfig();
+    raw.max_inflight_bytes = 5U * 1024U * 1024U;
+    EXPECT_EQ(buildHttpServerConfig(raw).maxInFlightBytes, 5U * 1024U * 1024U);
+
+    // Unset (<=0) -> built-in default (this setting is not env-driven).
+    raw.max_inflight_bytes = 0;
+    EXPECT_EQ(buildHttpServerConfig(raw).maxInFlightBytes, 256U * 1024U * 1024U);
+}
+
+TEST(HttpServerConfigTest, MaxConnectionsStructWinsElseDefault)
+{
+    clearHttpEnvironment();
+
+    auto raw = zeroedConfig();
+    raw.max_parallel_connections = 128;
+    EXPECT_EQ(buildHttpServerConfig(raw).maxParallelConnections, 128U);
+
+    // Unset (<=0) -> built-in default (this setting is not env-driven).
+    raw.max_parallel_connections = 0;
+    EXPECT_EQ(buildHttpServerConfig(raw).maxParallelConnections, 512U);
 }
 
 TEST(HttpServerConfigTest, StructValuesWin)
@@ -125,11 +154,11 @@ TEST(HttpServerTest, RegisterRoutesDoesNotThrow)
     EXPECT_NO_THROW({
         server->addRoute(Method::Get,
                          "/",
-                         [](const HttpRequest&, std::shared_ptr<IHttpResponder> r)
+                         [](std::shared_ptr<const HttpRequest>, std::shared_ptr<IHttpResponder> r)
                          { r->send(HttpResponse::json(200, "{}")); });
         server->addRoute(Method::Post,
                          "/events",
-                         [](const HttpRequest&, std::shared_ptr<IHttpResponder> r)
+                         [](std::shared_ptr<const HttpRequest>, std::shared_ptr<IHttpResponder> r)
                          { r->send(HttpResponse::json(202, "{}")); });
     });
 }
@@ -162,14 +191,14 @@ TEST(HttpServerTest, StopWithoutStartIsSafe)
 
 TEST(HttpResponderContractTest, ImmediateResponseMapping)
 {
-    RouteHandler handler = [](const HttpRequest&, std::shared_ptr<IHttpResponder> responder)
+    RouteHandler handler = [](std::shared_ptr<const HttpRequest>, std::shared_ptr<IHttpResponder> responder)
     {
         responder->send(HttpResponse::json(201, R"({"created":true})"));
     };
 
-    HttpRequest request;
-    request.method = Method::Post;
-    request.target = "/thing";
+    auto request = std::make_shared<HttpRequest>();
+    request->method = Method::Post;
+    request->target = "/thing";
 
     auto responder = std::make_shared<CapturingResponder>();
     handler(request, responder);
@@ -185,16 +214,25 @@ TEST(HttpResponderContractTest, ImmediateResponseMapping)
 TEST(HttpResponderContractTest, DeferredResponseFromAnotherThread)
 {
     std::shared_ptr<IHttpResponder> held;
+    std::shared_ptr<const HttpRequest> heldRequest;
 
-    // Handler defers: it stashes the responder and returns without answering.
-    RouteHandler handler = [&held](const HttpRequest&, std::shared_ptr<IHttpResponder> responder)
+    // Handler defers: it stashes the request AND the responder and returns without answering.
+    RouteHandler handler =
+        [&held, &heldRequest](std::shared_ptr<const HttpRequest> request, std::shared_ptr<IHttpResponder> responder)
     {
+        heldRequest = std::move(request);
         held = std::move(responder);
     };
 
     auto responder = std::make_shared<CapturingResponder>();
-    handler(HttpRequest {}, responder);
+    {
+        // The request the transport would build; it drops at the end of this scope.
+        auto request = std::make_shared<const HttpRequest>();
+        handler(request, responder);
+    }
 
+    // The shared request survived the handler call: it can travel across deferred stages.
+    ASSERT_NE(heldRequest, nullptr);
     ASSERT_FALSE(responder->captured.has_value()); // not answered yet
 
     // Complete the response later, from a different thread.

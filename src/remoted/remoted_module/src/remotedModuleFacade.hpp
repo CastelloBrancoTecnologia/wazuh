@@ -12,14 +12,6 @@
 #ifndef _REMOTED_MODULE_FACADE_HPP
 #define _REMOTED_MODULE_FACADE_HPP
 
-#include "auth/keystore.hpp"
-#include "endpoints/authGateway.hpp"
-#include "http_server/IHttpServer.hpp"
-#include "http_server/httpServerConfig.hpp"
-#include "http_server/httpServerFactory.hpp"
-#include "loggerHelper.h"
-#include "remoted_module.h"
-#include "singleton.hpp"
 #include <atomic>
 #include <condition_variable>
 #include <cstdarg>
@@ -28,6 +20,15 @@
 #include <memory>
 #include <mutex>
 #include <thread>
+
+#include "auth/keystore.hpp"
+#include "endpoints/authGateway.hpp"
+#include "http_server/IHttpServer.hpp"
+#include "http_server/httpServerConfig.hpp"
+#include "http_server/httpServerFactory.hpp"
+#include "loggerHelper.h"
+#include "remoted_module.h"
+#include "singleton.hpp"
 
 constexpr auto REMOTED_MODULE_LOGTAG {"wazuh-manager-remoted:communication"}; ///< Tag used for remoted module logging.
 
@@ -139,7 +140,8 @@ private:
         m_httpServer->addRoute(
             remoted::http::Method::Get,
             "/",
-            [](const remoted::http::HttpRequest&, std::shared_ptr<remoted::http::IHttpResponder> responder)
+            [](std::shared_ptr<const remoted::http::HttpRequest>,
+               std::shared_ptr<remoted::http::IHttpResponder> responder)
             { responder->send(remoted::http::HttpResponse::json(200, R"({"status":"ok","module":"remoted"})")); });
 
         // Dummy /stateless: the gateway runs the full AES-CMAC validation and
@@ -149,12 +151,12 @@ private:
         // TODO: parse the H/E payload's header (a JSON library is needed) and
         // check its embedded agent id against AuthenticatedRequest::agentId,
         // rejecting a mismatch with AuthError::PayloadAgentMismatch.
-        m_authGateway->addAuthenticatedRoute(
-            *m_httpServer,
-            remoted::http::Method::Post,
-            "/stateless",
-            [](const remoted::auth::AuthenticatedRequest&, std::shared_ptr<remoted::http::IHttpResponder> responder)
-            { responder->send(remoted::http::HttpResponse {200, "", {}}); });
+        m_authGateway->addAuthenticatedRoute(*m_httpServer,
+                                             remoted::http::Method::Post,
+                                             "/stateless",
+                                             [](std::shared_ptr<const remoted::auth::AuthenticatedRequest>,
+                                                std::shared_ptr<remoted::http::IHttpResponder> responder)
+                                             { responder->send(remoted::http::HttpResponse {200, "", {}}); });
 
         m_httpServer->start(config);
     }

@@ -42,6 +42,7 @@ without touching any registered endpoint.
 src/http_server/
 ├── IHttpServer.hpp          # neutral interface + types (Method/HttpRequest/HttpResponse/
 │                            #   IHttpResponder/HttpServerConfig). No transport types leak here.
+├── inFlightBudget.hpp       # global in-flight byte budget + RAII Reservation (backpressure/429)
 ├── httpServerConfig.hpp/.cpp# buildHttpServerConfig(): C-ABI struct -> HttpServerConfig (+ fallbacks)
 ├── httpServerFactory.hpp    # makeHttpServer() -> the single transport swap point
 └── RestinioHttpServer.hpp/.cpp # RESTinio + OpenSSL implementation (PImpl hides RESTinio in the .cpp)
@@ -49,14 +50,36 @@ src/http_server/
 
 - **Endpoint registration:** `addRoute(Method, path, handler)` before `start()`.
 - **Async handlers (non-blocking I/O threads):** a raw handler is
-  `void(const HttpRequest&, std::shared_ptr<IHttpResponder>)`. Each request is dispatched to a
-  bounded worker pool with a **deferred response**, so RESTinio's I/O threads never block on
-  slow handler work (disk, calls to other APIs). A handler may respond inline or capture the
-  responder, offload the blocking work, and call `responder->send(...)` later from any thread.
-- **Configuration** (via the C-ABI struct, each with env/default fallback when empty/0):
-  `port`, `certificate_path`, `private_key_path`, `io_threads`, `http_worker_threads`.
-  Environment overrides: `WAZUH_REMOTED_HTTPS_{ADDRESS,PORT,IO_THREADS,WORKER_THREADS,
-  MAX_BODY_SIZE,CERTIFICATE,PRIVATE_KEY}`.
+  `void(std::shared_ptr<const HttpRequest>, std::shared_ptr<IHttpResponder>)`. Each request is
+  dispatched to a bounded worker pool with a **deferred response**, so RESTinio's I/O threads never
+  block on slow handler work (disk, calls to other APIs). A handler may respond inline or capture the
+  request and responder, offload the blocking work, and call `responder->send(...)` later from any
+  thread. The request is a `shared_ptr<const>` so it can travel across deferred pipeline stages;
+  keeping it alive keeps its in-flight byte reservation charged (see below).
+- **Memory management (layered):** the worker-pool queue is unbounded on its own, so three layers
+  bound memory:
+    1. **In-flight byte budget** — the transport reserves each request's payload (`body + a small
+       per-request overhead`) against a global budget *before* handing it to the worker pool. When
+       the budget is exhausted the request is rejected with **`429 Too Many Requests`** instead of
+       queueing, giving the backpressure the raw asio pool lacks. The reservation is an RAII token
+       carried by the request's shared context and released the instant the request is destroyed
+       (queued + handler + deferred response all covered). Configured via remoted
+       (`max_inflight_bytes`).
+    2. **`maxBodySize`** — per-request read-phase cap (RESTinio rejects an oversized `Content-Length`
+       early by closing the connection). *Note:* RESTinio 0.7.9 has no dynamic pre-body hook, so the
+       budget is charged once the body is already buffered; `maxBodySize` is what bounds a single
+       request's peak.
+    3. **`maxParallelConnections`** — bounds simultaneous connections, so the read-phase peak (bodies
+       still arriving, before they reach the budget) is bounded by `maxParallelConnections *
+       maxBodySize`.
+- **Configuration** (via the C-ABI struct; each numeric field falls back to a built-in default when
+  `<=0`): `port`, `certificate_path`, `private_key_path`, `io_threads`, `http_worker_threads`,
+  `max_inflight_bytes` (bytes; default 256 MiB) and `max_parallel_connections` (default 512). The
+  two memory-management fields come from remoted's config **only** — deliberately not env-driven.
+  The transport clamps the budget up to at least one max-size request so a too-small value can't
+  reject everything.
+  Legacy environment overrides (transport/TLS knobs only, slated for deprecation):
+  `WAZUH_REMOTED_HTTPS_{ADDRESS,PORT,IO_THREADS,WORKER_THREADS,MAX_BODY_SIZE,CERTIFICATE,PRIVATE_KEY}`.
 - **Restart-friendly bind:** the RESTinio acceptor sets `SO_REUSEADDR`
   (`acceptor_options_setter`), so a manager restart rebinds the port immediately instead of
   failing with `EADDRINUSE` while the previous socket lingers in `TIME_WAIT`.
@@ -77,9 +100,10 @@ src/endpoints/
 ```
 
 - **Endpoint handler (async):**
-  `using AuthenticatedHandler = std::function<void(const remoted::auth::AuthenticatedRequest&, std::shared_ptr<IHttpResponder>)>;`
+  `using AuthenticatedHandler = std::function<void(std::shared_ptr<const remoted::auth::AuthenticatedRequest>, std::shared_ptr<IHttpResponder>)>;`
   It runs on the worker pool after auth succeeds and **owns delivering the response** — inline or
-  later (async), by calling `responder->send(...)` exactly once.
+  later (async), by calling `responder->send(...)` exactly once. The verified request is a
+  `shared_ptr<const>` so the handler can retain it across deferred stages without copying the payload.
 - **`AuthGateway`** owns one `AuthMiddleware` and exposes
   `addAuthenticatedRoute(IHttpServer&, Method, path, AuthenticatedHandler)`. It registers a raw
   async route whose worker-thread body runs the full validation (`beginSession → update → finish`,
@@ -144,9 +168,11 @@ void remoted_module_stop(void);
 ## Tests
 
 Unit tests (built when `UNIT_TEST` is enabled) live in `test/unit/`: `remotedModule_test.cpp`
-(C-ABI black-box), `httpServer_test.cpp` (transport config + responder contract),
-`authGateway_test.cpp` (gateway: 400/401 paths, valid-auth success, handler-exception → 500), plus
-the auth core `cmac_test.cpp`, `authMiddleware_test.cpp`, `keystore_test.cpp`.
+(C-ABI black-box), `httpServer_test.cpp` (transport config incl. in-flight-budget/max-connections
+resolution + responder contract incl. a shared request surviving a deferred handler),
+`inFlightBudget_test.cpp` (reserve/release accounting, exhaustion, RAII move-once, disabled mode,
+concurrency), `authGateway_test.cpp` (gateway: 400/401 paths, valid-auth success, handler-exception
+→ 500), plus the auth core `cmac_test.cpp`, `authMiddleware_test.cpp`, `keystore_test.cpp`.
 
 ```bash
 ctest --test-dir <build> -R remoted_module_utest -V
