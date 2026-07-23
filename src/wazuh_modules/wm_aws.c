@@ -363,6 +363,33 @@ void wm_aws_check() {
 
 }
 
+// Quote a value before appending it to the command line so it survives the
+// word-splitting that wm_exec() performs through w_strtok(). Otherwise a value with
+// spaces (for example a discard_regex like "Security Hub Insight Results") is broken
+// into several tokens and the AWS script rejects it with "unrecognized arguments".
+// Embedded quotes and backslashes are escaped so the value reaches the script intact.
+static void wm_aws_add_quoted_arg(char **command, const char *value) {
+    char *quoted = NULL;
+    const size_t len = strlen(value);
+    size_t j = 0;
+
+    // Room for the surrounding quotes, a backslash before every character and the '\0'.
+    os_calloc(len * 2 + 3, sizeof(char), quoted);
+
+    quoted[j++] = '"';
+    for (size_t i = 0; i < len; i++) {
+        if (value[i] == '"' || value[i] == '\\') {
+            quoted[j++] = '\\';
+        }
+        quoted[j++] = value[i];
+    }
+    quoted[j++] = '"';
+    quoted[j] = '\0';
+
+    wm_strcat(command, quoted, ' ');
+    os_free(quoted);
+}
+
 // Run a bucket parsing
 #ifdef WAZUH_UNIT_TESTING
 __attribute__((weak))
@@ -445,11 +472,11 @@ void wm_aws_run_s3(wm_aws *aws_config, wm_aws_bucket *exec_bucket) {
     }
     if (exec_bucket->discard_field) {
         wm_strcat(&command, "--discard-field", ' ');
-        wm_strcat(&command, exec_bucket->discard_field, ' ');
+        wm_aws_add_quoted_arg(&command, exec_bucket->discard_field);
     }
     if (exec_bucket->discard_regex) {
         wm_strcat(&command, "--discard-regex", ' ');
-        wm_strcat(&command, exec_bucket->discard_regex, ' ');
+        wm_aws_add_quoted_arg(&command, exec_bucket->discard_regex);
     }
     if (exec_bucket->sts_endpoint) {
         wm_strcat(&command, "--sts_endpoint", ' ');
@@ -616,11 +643,11 @@ void wm_aws_run_service(wm_aws *aws_config, wm_aws_service *exec_service) {
     }
     if (exec_service->discard_field) {
         wm_strcat(&command, "--discard-field", ' ');
-        wm_strcat(&command, exec_service->discard_field, ' ');
+        wm_aws_add_quoted_arg(&command, exec_service->discard_field);
     }
     if (exec_service->discard_regex) {
         wm_strcat(&command, "--discard-regex", ' ');
-        wm_strcat(&command, exec_service->discard_regex, ' ');
+        wm_aws_add_quoted_arg(&command, exec_service->discard_regex);
     }
     if (exec_service->sts_endpoint) {
         wm_strcat(&command, "--sts_endpoint", ' ');
@@ -770,11 +797,11 @@ void wm_aws_run_subscriber(wm_aws *aws_config, wm_aws_subscriber *exec_subscribe
 
     if (exec_subscriber->discard_field) {
         wm_strcat(&command, "--discard-field", ' ');
-        wm_strcat(&command, exec_subscriber->discard_field, ' ');
+        wm_aws_add_quoted_arg(&command, exec_subscriber->discard_field);
     }
     if (exec_subscriber->discard_regex) {
         wm_strcat(&command, "--discard-regex", ' ');
-        wm_strcat(&command, exec_subscriber->discard_regex, ' ');
+        wm_aws_add_quoted_arg(&command, exec_subscriber->discard_regex);
     }
 
     if (isDebug()) {
