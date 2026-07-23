@@ -193,6 +193,68 @@ bool loadTimeZoneDB(const std::string& version, bool autoUpdate)
     }
 }
 
+std::size_t curlWriteToString(char* ptr, std::size_t size, std::size_t nmemb, void* userdata)
+{
+    static_cast<std::string*>(userdata)->append(ptr, size * nmemb);
+    return size * nmemb;
+}
+
+// Replaces date::remote_version(), which breaks whenever IANA tweaks its release page
+// markup (e.g. dropping the "tzdata" prefix from release links). Tolerates both forms.
+std::string fetchLatestTZDBVersion()
+{
+    auto* curl = curl_easy_init();
+    if (curl == nullptr)
+    {
+        return "";
+    }
+
+    std::string body;
+    curl_easy_setopt(curl, CURLOPT_URL, "https://www.iana.org/time-zones");
+    curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, curlWriteToString);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &body);
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT, 20L);
+    const auto res = curl_easy_perform(curl);
+    curl_easy_cleanup(curl);
+
+    if (res != CURLE_OK)
+    {
+        LOG_WARNING("[{}] Failed to reach IANA to check the latest timezone database version: '{}'",
+                    LOG_MODULE_NAME,
+                    curl_easy_strerror(res));
+        return "";
+    }
+
+    constexpr std::string_view RELEASES_PATH = "/time-zones/releases/";
+    constexpr std::string_view LEGACY_PREFIX = "tzdata";
+    constexpr std::size_t VERSION_LEN = 5;
+
+    const auto releasesPos = body.find(RELEASES_PATH);
+    if (releasesPos == std::string::npos)
+    {
+        LOG_WARNING("[{}] Could not find the timezone database release path in IANA's page. The page format may "
+                    "have changed",
+                    LOG_MODULE_NAME);
+        return "";
+    }
+
+    auto versionPos = releasesPos + RELEASES_PATH.size();
+    if (body.compare(versionPos, LEGACY_PREFIX.size(), LEGACY_PREFIX) == 0)
+    {
+        versionPos += LEGACY_PREFIX.size();
+    }
+
+    if (versionPos + VERSION_LEN > body.size())
+    {
+        LOG_WARNING("[{}] Timezone database release path found but the version could not be parsed",
+                    LOG_MODULE_NAME);
+        return "";
+    }
+
+    return body.substr(versionPos, VERSION_LEN);
+}
+
 /**
  * @brief Download and install the timezone database.
  *
@@ -229,7 +291,7 @@ void initTZDB(const std::string& path, bool autoUpdate, const std::string& force
     if (autoUpdate)
     {
         LOG_INFO("[{}] Auto-update for timezone database is enabled", LOG_MODULE_NAME);
-        rv = date::remote_version();
+        rv = fetchLatestTZDBVersion();
     }
     LOG_DEBUG("[{}] Remote timezone database version: '{}'", LOG_MODULE_NAME, rv);
 
