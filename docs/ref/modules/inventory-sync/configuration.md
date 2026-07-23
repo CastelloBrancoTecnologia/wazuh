@@ -82,8 +82,8 @@ Example configuration payload passed to the module at startup:
   "clusterName": "wazuh",
   "clusterNodeName": "node01",
   "maxSessions": 1000,
-  "queueSize": 10000,
-  "dataValueQuota": 500000,
+  "queueSize": 1000,
+  "dataValueQuota": 250000,
   "indexerBulkSize": 10485760,
   "indexerFlushInterval": 20
 }
@@ -114,10 +114,10 @@ When the session limit is reached, incoming Start messages receive `Status_Offli
 Input worker queue capacity for buffering incoming router messages.
 
 ```ini
-wazuh_modules.inventory_sync_queue_size=10000
+wazuh_modules.inventory_sync_queue_size=1000
 ```
 
-- **Default value:** `10000`
+- **Default value:** `1000`
 - **Allowed values:** `100` to `1000000`
 - **Note:** Messages are dropped when queue is full
 
@@ -131,10 +131,10 @@ When the queue reaches capacity:
 Global DataValue quota limiting total items across all active sessions.
 
 ```ini
-wazuh_modules.inventory_sync_data_value_quota=500000
+wazuh_modules.inventory_sync_data_value_quota=250000
 ```
 
-- **Default value:** `500000`
+- **Default value:** `250000`
 - **Allowed values:** `1` to `1000000000`
 - **Note:** Quota is reserved on session Start and returned on session End
 
@@ -178,17 +178,17 @@ Drives the background timer that flushes the bulk buffer when the size threshold
 
 ### Default Configuration
 
-Standard inventory sync settings for most deployments:
+Standard inventory sync settings for most deployments (these are the compiled-in defaults):
 
 ```ini
 # Maximum concurrent sessions
 wazuh_modules.max_sessions=1000
 
 # Input queue capacity
-wazuh_modules.inventory_sync_queue_size=10000
+wazuh_modules.inventory_sync_queue_size=1000
 
 # Global DataValue quota
-wazuh_modules.inventory_sync_data_value_quota=500000
+wazuh_modules.inventory_sync_data_value_quota=250000
 
 # Indexer bulk size (10 MB)
 wazuh_modules.inventory_sync_indexer_bulk_size_bytes=10485760
@@ -268,28 +268,31 @@ The current implementation relies on fixed runtime constants that cannot be conf
 
 | Parameter | Current Behavior |
 |-----------|------------------|
-| Router topic | `inventory-states` |
+| Router topic (inbound) | `inventory-states` |
 | Subscriber ID | `inventory-sync-module` |
-| RocksDB path | `inventory_sync/` |
-| Worker threads | `std::thread::hardware_concurrency()` |
-| Session activity window | `DEFAULT_TIME = 10 minutes` |
-| Stale session cleanup threshold | `20 minutes` without activity |
-| Cleanup sweep interval | `10 minutes` |
+| Response transport (outbound) | AR datagram socket `queue/sockets/ar` (`msg_to_agent` framing, `<module>_sync` tag) |
+| Keystore socket | `queue/sockets/keystore` |
+| RocksDB path | `queue/inventory_sync/` (relative to the manager home) |
+| Input worker threads | `cpp_get_nproc()` |
+| Indexer-completion worker threads | `1` (serialized) |
+| Cleanup sweep interval | `DEFAULT_TIME = 10 minutes` |
+| Stale session cleanup threshold | `DEFAULT_TIME * 2 = 20 minutes` without activity |
 | Wait for metadata or group reconciliation | Up to `60 seconds` for other sessions of same agent |
+| ModuleCheck checksum retries | `5` attempts, `10 s` apart |
 
 ---
 
 ## Session Storage
 
-Inventory Sync stores in-flight session data in RocksDB under `inventory_sync/`.
+Inventory Sync stores in-flight session data in RocksDB under `queue/inventory_sync/` (the `INVENTORY_SYNC_PATH` constant, resolved relative to the manager home directory).
 
 **Storage conventions:**
 - DataValue entries use `{session}_{seq}` keys
 - DataContext entries use `{session}_{seq}_context` keys
 - Session data is deleted after successful completion, error handling, or stale-session cleanup
-- The RocksDB directory is cleared when the module starts
+- The RocksDB directory is cleared (`remove_all`) when the module starts
 
-**Location:** `/var/wazuh-manager/var/lib/wazuh-db/inventory_sync/`
+**Location:** `/var/wazuh-manager/queue/inventory_sync/`
 
 ---
 
@@ -297,12 +300,12 @@ Inventory Sync stores in-flight session data in RocksDB under `inventory_sync/`.
 
 ### Router Dependency
 
-The module subscribes to the Router and expects FlatBuffer messages on the `inventory-states` topic.
+The module subscribes to the Router and expects FlatBuffer messages on the `inventory-states` topic. Responses (`StartAck`, `EndAck`, `ReqRet`) are **not** sent back over the Router; they are written to the manager active-response datagram socket `queue/sockets/ar`, framed as `(msg_to_agent) [] N!s <agentId> <size> <module>_sync <flatbuffer>`, and delivered to the agent by `remoted`.
 
 **Requirements:**
-- Router must be active on the manager
+- Router must be active on the manager (inbound `inventory-states` topic)
 - Agents must emit the synchronization protocol
-- Response path must be available for `StartAck`, `EndAck`, and retransmission messages
+- The active-response socket (`queue/sockets/ar`) must be available for `StartAck`, `EndAck`, and `ReqRet` responses
 
 ### Indexer Dependency
 
@@ -363,8 +366,8 @@ The `inventory_sync_queue_size` parameter controls memory usage and message buff
 
 Balance between allowing large inventory payloads and preventing memory exhaustion:
 
-- **Conservative:** 250000 (supports ~250 concurrent medium-sized inventories)
-- **Balanced:** 500000 (default)
+- **Conservative:** 250000 (default; supports ~250 concurrent medium-sized inventories)
+- **Balanced:** 500000
 - **Aggressive:** 2000000 (supports many large inventories)
 
 ### Indexer Bulk Settings
@@ -451,10 +454,10 @@ Check session storage usage:
 
 ```bash
 # Check RocksDB directory size
-du -sh /var/wazuh-manager/var/lib/wazuh-db/inventory_sync/
+du -sh /var/wazuh-manager/queue/inventory_sync/
 
 # List active session data
-ls -lh /var/wazuh-manager/var/lib/wazuh-db/inventory_sync/
+ls -lh /var/wazuh-manager/queue/inventory_sync/
 ```
 
 ---
@@ -554,7 +557,7 @@ ls -lh /var/wazuh-manager/var/lib/wazuh-db/inventory_sync/
 - If sessions persist, check RocksDB storage and consider manual cleanup:
   ```bash
   systemctl stop wazuh-manager
-  rm -rf /var/wazuh-manager/var/lib/wazuh-db/inventory_sync/*
+  rm -rf /var/wazuh-manager/queue/inventory_sync/*
   systemctl start wazuh-manager
   ```
 
