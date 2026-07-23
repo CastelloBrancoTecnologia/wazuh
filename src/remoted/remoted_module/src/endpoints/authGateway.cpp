@@ -19,6 +19,7 @@
 #include <exception>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <variant>
 
@@ -151,11 +152,20 @@ namespace remoted::endpoints
                 // the responder's send-once guarantee makes this 500 a no-op.
                 try
                 {
+                    // Attach the verified body as a zero-copy Payload: a view into the
+                    // transport's single request buffer plus a keep-alive that pins that
+                    // buffer (and its in-flight byte reservation). MOVE our request
+                    // shared_ptr into the keep-alive so the handler becomes the sole owner
+                    // -- dropping it (or calling payload.release()) then frees the buffer
+                    // and restores the budget while the responder lives on to reply.
+                    auto authRequest = std::get<remoted::auth::AuthenticatedRequest>(std::move(finished));
+                    const std::string_view bodyView {request->body}; // capture BEFORE moving request
+                    authRequest.payload = remoted::auth::Payload {bodyView, std::move(request)};
+
                     // Hand the handler a shared_ptr<const> so it can retain the verified
                     // request across deferred pipeline stages without copying the payload.
-                    auto authRequest = std::make_shared<const remoted::auth::AuthenticatedRequest>(
-                        std::get<remoted::auth::AuthenticatedRequest>(std::move(finished)));
-                    handler(std::move(authRequest), responder);
+                    handler(std::make_shared<const remoted::auth::AuthenticatedRequest>(std::move(authRequest)),
+                            responder);
                 }
                 catch (const std::exception& e)
                 {

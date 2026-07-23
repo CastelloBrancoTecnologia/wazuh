@@ -11,27 +11,89 @@
 
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string>
-#include <vector>
+#include <string_view>
 
 namespace remoted::auth
 {
+
+    /**
+     * @brief Zero-copy view of the verified request body, with explicit release.
+     *
+     * The bytes are NOT owned here: they live in a single transport-owned buffer
+     * that this holder keeps alive via an opaque keep-alive (a shared_ptr to the
+     * transport's request context, which also carries the in-flight byte
+     * reservation). So there is exactly one physical copy of the payload.
+     *
+     * Lifetime contract: bytes() is valid until the payload is released -- either
+     * by destroying the owning AuthenticatedRequest (RAII) or by calling release()
+     * explicitly (e.g. once the handler has forwarded the body downstream and only
+     * needs the responder afterwards). Releasing drops the keep-alive, freeing the
+     * buffer and restoring the byte budget. Confine a payload to one thread.
+     */
+    class Payload
+    {
+    public:
+        Payload() = default;
+
+        Payload(std::string_view view, std::shared_ptr<const void> keepAlive)
+            : m_keepAlive {std::move(keepAlive)}
+            , m_view {view}
+        {
+        }
+
+        /// @return The body bytes, or an empty view once released.
+        std::string_view bytes() const noexcept
+        {
+            return m_keepAlive ? m_view : std::string_view {};
+        }
+
+        std::size_t size() const noexcept
+        {
+            return bytes().size();
+        }
+
+        bool empty() const noexcept
+        {
+            return bytes().empty();
+        }
+
+        /**
+         * @brief Release the underlying buffer and the in-flight byte reservation now.
+         *
+         * Idempotent. After this, bytes() is empty. Const because it manages the
+         * payload's lifetime, not the (const) identity of the request that owns it.
+         */
+        void release() const noexcept
+        {
+            m_keepAlive.reset();
+            m_view = {};
+        }
+
+    private:
+        mutable std::shared_ptr<const void> m_keepAlive; ///< Pins the transport buffer + byte reservation.
+        mutable std::string_view m_view;                 ///< View into that buffer; empty once released.
+    };
 
     /**
      * @brief Identity + payload an endpoint handler receives once the MAC has
      *        been verified.
      *
      * This struct is the contract between the transport and endpoint-specific
-     * code, so it must never carry a transport-specific type.
+     * code, so it must never carry a transport-specific type. The small identity
+     * fields are owned (they outlive an early payload release); the body is a
+     * zero-copy Payload view (see above).
      */
     struct AuthenticatedRequest
     {
-        std::string agentId;            ///< Agent id parsed from the Authorization header.
-        std::string protocolVersion;    ///< Value of the protocol-version header.
-        std::string method;             ///< Uppercase HTTP method, e.g. "POST".
-        std::string requestTarget;      ///< Raw path + query, exactly as received.
-        std::vector<std::uint8_t> body; ///< Raw request body, exactly as received.
+        std::string agentId;         ///< Agent id parsed from the Authorization header.
+        std::string protocolVersion; ///< Value of the protocol-version header.
+        std::string method;          ///< Uppercase HTTP method, e.g. "POST".
+        std::string requestTarget;   ///< Raw path + query, exactly as received.
+        Payload payload;             ///< Verified request body (a view into the single transport buffer).
     };
 
     /**

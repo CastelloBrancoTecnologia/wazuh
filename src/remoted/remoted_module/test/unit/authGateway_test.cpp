@@ -232,15 +232,18 @@ TEST(AuthGatewayTest, ValidAuthReachesHandlerWithVerifiedRequest)
     auto gateway = makeGateway();
 
     std::string seenAgentId;
-    gateway.addAuthenticatedRoute(server,
-                                  Method::Post,
-                                  "/stateless",
-                                  [&seenAgentId](std::shared_ptr<const remoted::auth::AuthenticatedRequest> authReq,
-                                                 std::shared_ptr<IHttpResponder> responder)
-                                  {
-                                      seenAgentId = authReq->agentId;
-                                      responder->send(HttpResponse::json(200, R"({"ok":true})"));
-                                  });
+    std::string seenBody;
+    gateway.addAuthenticatedRoute(
+        server,
+        Method::Post,
+        "/stateless",
+        [&seenAgentId, &seenBody](std::shared_ptr<const remoted::auth::AuthenticatedRequest> authReq,
+                                  std::shared_ptr<IHttpResponder> responder)
+        {
+            seenAgentId = authReq->agentId;
+            seenBody = std::string {authReq->payload.bytes()}; // zero-copy view of the verified body
+            responder->send(HttpResponse::json(200, R"({"ok":true})"));
+        });
 
     const auto request = signedRequest("some-body");
     auto responder = std::make_shared<CapturingResponder>();
@@ -248,7 +251,41 @@ TEST(AuthGatewayTest, ValidAuthReachesHandlerWithVerifiedRequest)
 
     ASSERT_TRUE(responder->captured.has_value());
     EXPECT_EQ(responder->captured->status, 200);
-    EXPECT_EQ(seenAgentId, "001"); // the handler received the authenticated identity
+    EXPECT_EQ(seenAgentId, "001");    // the handler received the authenticated identity
+    EXPECT_EQ(seenBody, "some-body"); // ... and a valid view of the payload
+}
+
+TEST(AuthGatewayTest, PayloadOutlivesDispatchAndReleaseKeepsMetadata)
+{
+    FakeHttpServer server;
+    auto gateway = makeGateway();
+
+    // Handler defers: it retains the authenticated request past the dispatch call.
+    std::shared_ptr<const remoted::auth::AuthenticatedRequest> held;
+    gateway.addAuthenticatedRoute(server,
+                                  Method::Post,
+                                  "/stateless",
+                                  [&held](std::shared_ptr<const remoted::auth::AuthenticatedRequest> authReq,
+                                          std::shared_ptr<IHttpResponder> responder)
+                                  {
+                                      held = std::move(authReq);
+                                      responder->send(HttpResponse::json(200, "{}"));
+                                  });
+
+    {
+        // The gateway keeps its OWN shared_ptr to the request alive via the payload
+        // keep-alive, independent of this local HttpRequest value.
+        const auto request = signedRequest("payload-bytes");
+        auto responder = std::make_shared<CapturingResponder>();
+        server.dispatch(Method::Post, "/stateless", request, responder);
+    }
+
+    ASSERT_NE(held, nullptr);
+    EXPECT_EQ(held->payload.bytes(), "payload-bytes"); // still valid after dispatch returned
+
+    held->payload.release();            // explicit early release
+    EXPECT_TRUE(held->payload.empty()); // payload gone
+    EXPECT_EQ(held->agentId, "001");    // ... but the small metadata survives release
 }
 
 TEST(AuthGatewayTest, HandlerExceptionYields500)

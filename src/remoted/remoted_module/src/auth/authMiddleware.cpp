@@ -255,7 +255,6 @@ namespace remoted::auth
             return AuthError::BodyTooLarge;
         }
         m_cmac->update(data, len);
-        m_body.insert(m_body.end(), data, data + len);
         return AuthError::None;
     }
 
@@ -267,12 +266,14 @@ namespace remoted::auth
             return AuthError::InvalidMac;
         }
 
+        // Identity only. The verified body is attached by the transport/gateway as a
+        // zero-copy Payload view into its single request buffer -- the middleware never
+        // buffers the body (the AES-CMAC above consumed it incrementally).
         AuthenticatedRequest req;
         req.agentId = std::move(m_agentId);
         req.protocolVersion = std::move(m_protocolVersion);
         req.method = std::move(m_method);
         req.requestTarget = std::move(m_requestTarget);
-        req.body = std::move(m_body);
         return req;
     }
 

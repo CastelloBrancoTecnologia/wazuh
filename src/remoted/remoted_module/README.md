@@ -62,8 +62,11 @@ src/http_server/
        per-request overhead`) against a global budget *before* handing it to the worker pool. When
        the budget is exhausted the request is rejected with **`429 Too Many Requests`** instead of
        queueing, giving the backpressure the raw asio pool lacks. The reservation is an RAII token
-       carried by the request's shared context and released the instant the request is destroyed
-       (queued + handler + deferred response all covered). Configured via remoted
+       living in the request's shared context alongside the single payload copy; it is released the
+       instant the context's last owner drops it. The **handler controls that**: dropping the request
+       shared_ptr (or calling `AuthenticatedRequest::payload.release()`) frees the payload buffer AND
+       the reservation together — even while a deferred reply is still outstanding, since the
+       responder no longer co-owns the buffer (see *Single-copy payload*). Configured via remoted
        (`max_inflight_bytes`).
     2. **`maxBodySize`** — per-request read-phase cap (RESTinio rejects an oversized `Content-Length`
        early by closing the connection). *Note:* RESTinio 0.7.9 has no dynamic pre-body hook, so the
@@ -72,6 +75,18 @@ src/http_server/
     3. **`maxParallelConnections`** — bounds simultaneous connections, so the read-phase peak (bodies
        still arriving, before they reach the budget) is bounded by `maxParallelConnections *
        maxBodySize`.
+- **Single-copy payload + early release:** the payload is copied exactly **once** — into the shared
+  `RequestContext`. RESTinio's original buffer is freed on the I/O thread right after (the responder
+  is a pre-created `response_builder` that no longer holds the request handle), the auth middleware
+  streams the AES-CMAC **without buffering** the body, and `AuthenticatedRequest::payload` is a
+  zero-copy `string_view` into that single copy (kept alive by a keep-alive to the context). A
+  handler can therefore **forward the payload, release it + its budget, and still reply later**:
+  `payload.release()` (or dropping the request) drops the buffer + reservation while the responder
+  survives to answer the agent when a downstream service responds. The small identity fields
+  (`agentId`, `method`, `requestTarget`) are owned, so they outlive an early release.
+  > Backpressure caveat: releasing the budget at forward means a request *parked waiting on a
+  > downstream service* no longer counts against `max_inflight_bytes`. A separate cap on outstanding
+  > deferred work (→ 429/503) is a planned follow-up; `maxParallelConnections` is a partial backstop.
 - **Configuration** (via the C-ABI struct; each numeric field falls back to a built-in default when
   `<=0`): `port`, `certificate_path`, `private_key_path`, `io_threads`, `http_worker_threads`,
   `max_inflight_bytes` (bytes; default 256 MiB) and `max_parallel_connections` (default 512). The
@@ -103,7 +118,9 @@ src/endpoints/
   `using AuthenticatedHandler = std::function<void(std::shared_ptr<const remoted::auth::AuthenticatedRequest>, std::shared_ptr<IHttpResponder>)>;`
   It runs on the worker pool after auth succeeds and **owns delivering the response** — inline or
   later (async), by calling `responder->send(...)` exactly once. The verified request is a
-  `shared_ptr<const>` so the handler can retain it across deferred stages without copying the payload.
+  `shared_ptr<const>` so the handler can retain it across deferred stages; its body is a zero-copy
+  `payload.bytes()` view, and `payload.release()` frees the body + byte budget early (keeping the
+  responder) once it has been forwarded — see *Single-copy payload* above.
 - **`AuthGateway`** owns one `AuthMiddleware` and exposes
   `addAuthenticatedRoute(IHttpServer&, Method, path, AuthenticatedHandler)`. It registers a raw
   async route whose worker-thread body runs the full validation (`beginSession → update → finish`,
@@ -121,11 +138,13 @@ src/endpoints/
 
 Framework-agnostic implementation of the agent<->manager request authentication protocol:
 canonical request construction, incremental AES-CMAC, timestamp window and constant-time
-comparison. `authTypes.hpp` holds the shared contract (`AuthenticatedRequest`/`AuthError`/
+comparison. `authTypes.hpp` holds the shared contract (`AuthenticatedRequest`/`Payload`/`AuthError`/
 `publicErrorFor`/`AuthConfig`) and `iAgentKeystore.hpp` the key-lookup interface; `authMiddleware`,
 `cmac`, `keystore` are the implementation. It knows nothing about RESTinio or sockets
 -- the `AuthGateway` (in `endpoints/`) is the only adapter between it and our transport. Depends on
-OpenSSL (linked into `remoted_module`).
+OpenSSL (linked into `remoted_module`). The middleware **streams** the AES-CMAC and never buffers the
+body: the verified body is exposed as a zero-copy `Payload` view that the `AuthGateway` attaches from
+the transport's single request buffer.
 
 Unit tests under `test/unit/` (`cmac_test.cpp`, `authMiddleware_test.cpp`,
 `keystore_test.cpp`); `authMiddleware_test.cpp` exercises `AuthMiddleware` against a
@@ -171,8 +190,10 @@ Unit tests (built when `UNIT_TEST` is enabled) live in `test/unit/`: `remotedMod
 (C-ABI black-box), `httpServer_test.cpp` (transport config incl. in-flight-budget/max-connections
 resolution + responder contract incl. a shared request surviving a deferred handler),
 `inFlightBudget_test.cpp` (reserve/release accounting, exhaustion, RAII move-once, disabled mode,
-concurrency), `authGateway_test.cpp` (gateway: 400/401 paths, valid-auth success, handler-exception
-→ 500), plus the auth core `cmac_test.cpp`, `authMiddleware_test.cpp`, `keystore_test.cpp`.
+concurrency), `payload_test.cpp` (zero-copy `Payload`: view validity, keep-alive pinning, explicit
+`release()` + RAII), `authGateway_test.cpp` (gateway: 400/401 paths, valid-auth success + payload
+view, payload outliving dispatch + release keeping metadata, handler-exception → 500), plus the auth
+core `cmac_test.cpp`, `authMiddleware_test.cpp`, `keystore_test.cpp`.
 
 ```bash
 ctest --test-dir <build> -R remoted_module_utest -V

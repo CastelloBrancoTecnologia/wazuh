@@ -134,12 +134,15 @@ namespace
     }
 
     /**
-     * @brief Everything that must live for a request's whole in-flight life.
+     * @brief The single owner of a request's payload buffer + its byte reservation.
      *
-     * Bundles the neutral request view handed to the handler with the byte
-     * reservation that is released the instant this context is destroyed. Held via
-     * shared_ptr so it can travel across deferred pipeline stages and be co-owned by
-     * the responder; the byte budget is restored once the last owner drops it.
+     * Holds the one physical copy of the request (body/target/headers, owned) plus
+     * the in-flight byte reservation. Handed to handlers via a shared_ptr; the
+     * neutral HttpRequest and the authenticated Payload are views/aliases onto it.
+     * The instant the last owner drops it, the buffer is freed and the byte budget
+     * is restored -- which is how a handler releases the payload early (drop the
+     * request shared_ptr, or call Payload::release()) while the responder lives on.
+     * The responder does NOT co-own it, so it is freed independently of the reply.
      */
     struct RequestContext
     {
@@ -147,20 +150,24 @@ namespace
         remoted::http::InFlightBudget::Reservation reservation;
     };
 
+    using ResponseBuilder = restinio::response_builder_t<restinio::restinio_controlled_output_t>;
+
     /**
-     * @brief Deferred responder wrapping a RESTinio request handle.
+     * @brief Deferred responder that owns a pre-created RESTinio response builder.
      *
-     * send() may be called from any thread and only the first call takes effect, so
-     * a handler can hold the responder, do slow work off the I/O threads, and reply
-     * once it is done. It co-owns the RequestContext so the request's byte
-     * reservation stays charged until the reply is actually delivered.
+     * The builder is created up-front from the request: create_response() moves the
+     * connection out of the request, so the RESTinio request handle -- and its body
+     * buffer -- can be dropped immediately (before any handler runs), leaving no
+     * second copy of the payload alive. The builder references nothing in the
+     * request, so send() can complete the response later from any thread (RESTinio
+     * marshals the write onto the connection's strand). send() is thread-safe and
+     * only the first call takes effect.
      */
     class RestinioResponder final : public remoted::http::IHttpResponder
     {
     public:
-        RestinioResponder(restinio::request_handle_t request, std::shared_ptr<RequestContext> context)
-            : m_request {std::move(request)}
-            , m_context {std::move(context)}
+        explicit RestinioResponder(const restinio::request_handle_t& request)
+            : m_builder {request->create_response(restinio::status_ok())}
         {
         }
 
@@ -171,25 +178,24 @@ namespace
                 return; // Response already delivered; ignore extra calls.
             }
 
-            auto restinioResponse = m_request->create_response(restinio::http_status_line_t {
+            m_builder.header().status_line(restinio::http_status_line_t {
                 restinio::http_status_code_t {static_cast<std::uint16_t>(response.status)},
                 reasonPhrase(response.status)});
 
-            restinioResponse.append_header(restinio::http_field::server, "wazuh-manager-remoted");
-            restinioResponse.append_header_date_field();
+            m_builder.append_header(restinio::http_field::server, "wazuh-manager-remoted");
+            m_builder.append_header_date_field();
 
             for (const auto& [name, value] : response.headers)
             {
-                restinioResponse.append_header(name, value);
+                m_builder.append_header(name, value);
             }
 
-            restinioResponse.set_body(std::move(response.body));
-            restinioResponse.done();
+            m_builder.set_body(std::move(response.body));
+            m_builder.done();
         }
 
     private:
-        restinio::request_handle_t m_request;
-        std::shared_ptr<RequestContext> m_context; ///< Holds the byte reservation alive until the reply is sent.
+        ResponseBuilder m_builder;
         std::atomic_flag m_answered = ATOMIC_FLAG_INIT;
     };
 
@@ -244,21 +250,29 @@ namespace remoted::http
                                 .done();
                         }
 
-                        // Bundle the neutral request with its reservation so the accounting
-                        // follows the request wherever it travels and is released once both
-                        // the handler's view and the responder drop it.
+                        // Copy the payload ONCE into our own buffer (owned by the context)
+                        // and attach the reservation. This is the single resident copy.
                         auto context = std::make_shared<RequestContext>(
                             RequestContext {makeHttpRequest(method, request), std::move(*reservation)});
 
-                        // Hand the request off to a worker thread and free the I/O
-                        // thread immediately (deferred response).
+                        // Create the response builder up-front (moves the connection out of
+                        // the request), then drop the RESTinio handle right here -- freeing
+                        // its body buffer on the I/O thread, before the request ever waits in
+                        // the worker queue. Only our single copy remains.
+                        auto responder = std::make_shared<RestinioResponder>(request);
+                        request.reset();
+
+                        // Hand off to a worker thread (deferred response) and cede SOLE
+                        // ownership of the context to the handler, so a handler that drops the
+                        // request (or releases its payload) frees the buffer + budget at once,
+                        // while the responder lives on to reply.
                         asio::post(*pool,
-                                   [handler, context, request = std::move(request)]() mutable
+                                   [handler, context = std::move(context), responder = std::move(responder)]() mutable
                                    {
-                                       auto responder =
-                                           std::make_shared<RestinioResponder>(std::move(request), context);
-                                       handler(std::shared_ptr<const HttpRequest>(context, &context->request),
-                                               std::move(responder));
+                                       auto neutralRequest =
+                                           std::shared_ptr<const HttpRequest>(context, &context->request);
+                                       context.reset(); // neutralRequest is now the sole context owner
+                                       handler(std::move(neutralRequest), std::move(responder));
                                    });
 
                         return restinio::request_accepted();
