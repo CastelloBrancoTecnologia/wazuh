@@ -1,5 +1,6 @@
 #include <chrono>
 #include <locale>
+#include <regex>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -199,8 +200,9 @@ std::size_t curlWriteToString(char* ptr, std::size_t size, std::size_t nmemb, vo
     return size * nmemb;
 }
 
-// Replaces date::remote_version(), which breaks whenever IANA tweaks its release page
-// markup (e.g. dropping the "tzdata" prefix from release links). Tolerates both forms.
+// Replaces date::remote_version(), which scrapes IANA's marketing page (www.iana.org) and
+// breaks whenever that page's markup changes. Reads the plain directory listing on
+// data.iana.org instead, the same host the actual tzdata download already uses.
 std::string fetchLatestTZDBVersion()
 {
     auto* curl = curl_easy_init();
@@ -210,11 +212,14 @@ std::string fetchLatestTZDBVersion()
     }
 
     std::string body;
-    curl_easy_setopt(curl, CURLOPT_URL, "https://www.iana.org/time-zones");
+    curl_easy_setopt(curl, CURLOPT_URL, "https://data.iana.org/time-zones/releases/");
     curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, curlWriteToString);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &body);
     curl_easy_setopt(curl, CURLOPT_TIMEOUT, 20L);
+    // Matches date::remote_download()/remote_install() below, which talk to this same host
+    // without peer verification (this build's libcurl has no CA bundle configured).
+    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
     const auto res = curl_easy_perform(curl);
     curl_easy_cleanup(curl);
 
@@ -226,33 +231,24 @@ std::string fetchLatestTZDBVersion()
         return "";
     }
 
-    constexpr std::string_view RELEASES_PATH = "/time-zones/releases/";
-    constexpr std::string_view LEGACY_PREFIX = "tzdata";
-    constexpr std::size_t VERSION_LEN = 5;
-
-    const auto releasesPos = body.find(RELEASES_PATH);
-    if (releasesPos == std::string::npos)
+    static const std::regex versionRe {R"(tzdata(\d{4}[a-z])\.tar\.gz)"};
+    std::string latest;
+    for (auto it = std::sregex_iterator(body.begin(), body.end(), versionRe); it != std::sregex_iterator(); ++it)
     {
-        LOG_WARNING("[{}] Could not find the timezone database release path in IANA's page. The page format may "
-                    "have changed",
+        const auto& version = (*it)[1].str();
+        if (version > latest)
+        {
+            latest = version;
+        }
+    }
+
+    if (latest.empty())
+    {
+        LOG_WARNING("[{}] Could not find any timezone database release in IANA's directory listing",
                     LOG_MODULE_NAME);
-        return "";
     }
 
-    auto versionPos = releasesPos + RELEASES_PATH.size();
-    if (body.compare(versionPos, LEGACY_PREFIX.size(), LEGACY_PREFIX) == 0)
-    {
-        versionPos += LEGACY_PREFIX.size();
-    }
-
-    if (versionPos + VERSION_LEN > body.size())
-    {
-        LOG_WARNING("[{}] Timezone database release path found but the version could not be parsed",
-                    LOG_MODULE_NAME);
-        return "";
-    }
-
-    return body.substr(versionPos, VERSION_LEN);
+    return latest;
 }
 
 /**
