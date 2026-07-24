@@ -50,6 +50,10 @@ TEST(ModuleConfigTest, DefaultsAppliedOnZeroFields)
     EXPECT_EQ(5000u, typed.drainTimeoutMs);
     EXPECT_EQ(4096u, typed.taskDedupMax);
     EXPECT_EQ(3600u, typed.taskDedupTtlS);
+    EXPECT_FALSE(typed.statsEnabled);
+    EXPECT_EQ(60u, typed.statsIntervalS);
+    EXPECT_FALSE(typed.configReportEnabled);
+    EXPECT_EQ(3600u, typed.configReportIntervalS);
 }
 
 TEST(ModuleConfigTest, ZeroedVerifyModeIsFullFailClosed)
