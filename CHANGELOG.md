@@ -18,9 +18,9 @@ All notable changes to this project will be documented in this file.
 - Added CVSS v4.0 support to the Vulnerability Scanner. ([#35623](https://github.com/wazuh/wazuh/issues/35623))
 - Added Engine metrics collection, normalization, and indexing pipeline. ([#35771](https://github.com/wazuh/wazuh/issues/35771))
 - Added new CVE 5.0 schema fields to the Vulnerability Detector content model. ([#36000](https://github.com/wazuh/wazuh/issues/36000))
-- Added Engine content management. ([#2445](https://github.com/wazuh/internal-devel-requests/issues/2445))
-- Added Engine content management tier 2. ([#3166](https://github.com/wazuh/internal-devel-requests/issues/3166))
 - Added manager watermarks. ([#35579](https://github.com/wazuh/wazuh/issues/35579))
+- Added byte-based capacity limits to wazuh-manager-remoted. ([#37052](https://github.com/wazuh/wazuh/issues/37052))
+- Added default API role mappings for the indexer users wazuh-admin, wazuh-readonly and wazuh-demo. ([#37706](https://github.com/wazuh/wazuh/issues/37706))
 
 #### Changed
 
@@ -41,7 +41,6 @@ All notable changes to this project will be documented in this file.
 - Randomized the cluster key generated during manager installation instead of using a hardcoded default. ([#36805](https://github.com/wazuh/wazuh/issues/36805))
 - Enabled shared-password agent enrollment by default, persisting the auto-generated `authd.pass` and synchronizing it to worker nodes, with fail-closed password validation. ([#36705](https://github.com/wazuh/wazuh/issues/36705))
 - Adapted API integration tests. ([#32698](https://github.com/wazuh/wazuh/issues/32698))
-- Migrated the remaining CI GitHub Actions artifacts (agent package builders, toolchain, and engine build/test workflows) to the internal S3 bucket, so no workflow uses `actions/upload-artifact`/`download-artifact`. ([#3502](https://github.com/wazuh/wazuh-automation/issues/3502))
 
 #### Removed
 
@@ -60,6 +59,7 @@ All notable changes to this project will be documented in this file.
 - Fixed `wazuh-db` error assigning groups by avoiding the keyentries counter as index. ([#34082](https://github.com/wazuh/wazuh/issues/34082))
 - Fixed token validation race condition after revoke. ([#35043](https://github.com/wazuh/wazuh/issues/35043))
 - Handled the stop signal during vulnerability feed download. ([#35638](https://github.com/wazuh/wazuh/issues/35638))
+- Fixed `GET /cluster/{node_id}/daemons/stats` always returning error 1014 for `wazuh-manager-analysisd` due to a protocol mismatch between `WazuhSocketJSON` and the engine's HTTP API socket. ([#37521](https://github.com/wazuh/wazuh/issues/37521))
 
 ### Agent
 
@@ -107,15 +107,7 @@ All notable changes to this project will be documented in this file.
 - Honored the shutdown signal in `agent-upgrade` `StartMQ` to avoid timeout warning on agent stop. ([#36092](https://github.com/wazuh/wazuh/issues/36092))
 - Adjusted DockerListener messages as log entries to fix event categorization. ([#36126](https://github.com/wazuh/wazuh/issues/36126))
 - Dropped orphan paths before promoting on agent startup to fix FIM. ([#36134](https://github.com/wazuh/wazuh/issues/36134))
-
-## Prior versions
-
-- [v4.14.5](https://github.com/wazuh/wazuh/blob/v4.14.5/CHANGELOG.md)
-- [v4.14.4](https://github.com/wazuh/wazuh/blob/v4.14.4/CHANGELOG.md)
-- [v4.14.3](https://github.com/wazuh/wazuh/blob/v4.14.3/CHANGELOG.md)
-- [v4.14.2](https://github.com/wazuh/wazuh/blob/v4.14.2/CHANGELOG.md)
-- [v4.14.1](https://github.com/wazuh/wazuh/blob/v4.14.1/CHANGELOG.md)
-- [v4.14.0](https://github.com/wazuh/wazuh/blob/v4.14.0/CHANGELOG.md)
-- [v4.13.1](https://github.com/wazuh/wazuh/blob/v4.13.1/CHANGELOG.md)
-- [v4.13.0](https://github.com/wazuh/wazuh/blob/v4.13.0/CHANGELOG.md)
+- Lowered the `wazuh-agentd` connection socket error log to debug level to avoid duplicating the "Lost connection with manager" error on transient disconnections. ([#37653](https://github.com/wazuh/wazuh/issues/37653))
+- Fixed a race condition when saving the Logcollector file status on shutdown. ([#37626](https://github.com/wazuh/wazuh/issues/37626))
+- Fixed an unbounded memory leak in `wazuh-modulesd` caused by a missing RPM macro context cleanup on every package scan cycle. ([#37656](https://github.com/wazuh/wazuh/issues/37656))
 
