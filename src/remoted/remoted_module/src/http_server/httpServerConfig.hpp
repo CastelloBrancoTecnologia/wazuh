@@ -30,8 +30,11 @@ namespace remoted::http
      *                        | WAZUH_REMOTED_HTTPS_WORKER_THREADS | 4
      *   - certificate   <- config.certificate_path | WAZUH_REMOTED_HTTPS_CERTIFICATE  | default
      *   - private key   <- config.private_key_path | WAZUH_REMOTED_HTTPS_PRIVATE_KEY  | default
-     *   - bind address  <- WAZUH_REMOTED_HTTPS_ADDRESS | 127.0.0.1
-     *   - max body size <- WAZUH_REMOTED_HTTPS_MAX_BODY_SIZE | 2 MiB
+     *   - bind address  <- config.bind_address | WAZUH_REMOTED_HTTPS_ADDRESS | 127.0.0.1
+     *   - max body size <- config.max_body_size | WAZUH_REMOTED_HTTPS_MAX_BODY_SIZE | 50 MiB
+     *   - ca            <- config.ca_path | WAZUH_REMOTED_HTTPS_CA | (unset -> verification disabled)
+     *   - ciphers       <- config.ciphers | WAZUH_REMOTED_HTTPS_CIPHERS | (unset -> library default)
+     *   - verification  <- config.verification_mode | WAZUH_REMOTED_HTTPS_VERIFICATION_MODE | none
      *
      * @param config Configuration handed by remoted.
      * @return Resolved HttpServerConfig.
