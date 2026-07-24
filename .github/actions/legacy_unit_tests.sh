@@ -14,7 +14,13 @@ build_wazuh_test_flags() {
     echo "Building Wazuh for target: $target"
     cd "$GITHUB_WORKSPACE"
     make deps -C src TARGET=${target} -j$(nproc)
-    make -C src TARGET=${target} TEST=1 -j$(nproc)
+    # The engine unit-test binaries (builder_utest, api_tester_utest, wazuh-engine)
+    # link dozens of static archives each; with -j$(nproc) their links overlap and
+    # the runner's RAM is exhausted, so the OOM killer terminates ld with SIGKILL.
+    # --no-keep-memory tells ld to reread symbol tables from disk instead of caching
+    # them, cutting peak memory at a small speed cost. It does not change the output.
+    # CMake seeds CMAKE_EXE_LINKER_FLAGS from LDFLAGS at configure time.
+    LDFLAGS="${LDFLAGS:+$LDFLAGS }-Wl,--no-keep-memory" make -C src TARGET=${target} TEST=1 -j$(nproc)
 }
 
 build_wazuh_unit_tests() {
