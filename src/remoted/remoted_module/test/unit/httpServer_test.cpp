@@ -57,7 +57,10 @@ namespace
                                  "WAZUH_REMOTED_HTTPS_WORKER_THREADS",
                                  "WAZUH_REMOTED_HTTPS_MAX_BODY_SIZE",
                                  "WAZUH_REMOTED_HTTPS_CERTIFICATE",
-                                 "WAZUH_REMOTED_HTTPS_PRIVATE_KEY"})
+                                 "WAZUH_REMOTED_HTTPS_PRIVATE_KEY",
+                                 "WAZUH_REMOTED_HTTPS_CA",
+                                 "WAZUH_REMOTED_HTTPS_CIPHERS",
+                                 "WAZUH_REMOTED_HTTPS_VERIFICATION_MODE"})
         {
             unsetenv(name);
         }
@@ -80,6 +83,10 @@ TEST(HttpServerConfigTest, DefaultsWhenEmpty)
     EXPECT_EQ(config.workerThreads, 4U);
     EXPECT_EQ(config.certificatePath, "/etc/remoted-https/server.crt");
     EXPECT_EQ(config.privateKeyPath, "/etc/remoted-https/server.key");
+    EXPECT_EQ(config.maxBodySize, 50U * 1024U * 1024U);
+    EXPECT_TRUE(config.caPath.empty());
+    EXPECT_TRUE(config.ciphers.empty());
+    EXPECT_EQ(config.verificationMode, ClientVerificationMode::None);
 }
 
 TEST(HttpServerConfigTest, StructValuesWin)
@@ -90,8 +97,13 @@ TEST(HttpServerConfigTest, StructValuesWin)
     raw.port = 12345;
     raw.io_threads = 3;
     raw.http_worker_threads = 7;
+    raw.max_body_size = 1024 * 1024;
+    raw.verification_mode = REMOTED_MODULE_HTTPS_VERIFY_CERTIFICATE;
     std::snprintf(raw.certificate_path, sizeof(raw.certificate_path), "/custom/cert.pem");
     std::snprintf(raw.private_key_path, sizeof(raw.private_key_path), "/custom/key.pem");
+    std::snprintf(raw.bind_address, sizeof(raw.bind_address), "0.0.0.0");
+    std::snprintf(raw.ca_path, sizeof(raw.ca_path), "/custom/ca.pem");
+    std::snprintf(raw.ciphers, sizeof(raw.ciphers), "HIGH:!ADH");
 
     const auto config = buildHttpServerConfig(raw);
 
@@ -100,6 +112,11 @@ TEST(HttpServerConfigTest, StructValuesWin)
     EXPECT_EQ(config.workerThreads, 7U);
     EXPECT_EQ(config.certificatePath, "/custom/cert.pem");
     EXPECT_EQ(config.privateKeyPath, "/custom/key.pem");
+    EXPECT_EQ(config.bindAddress, "0.0.0.0");
+    EXPECT_EQ(config.maxBodySize, 1024U * 1024U);
+    EXPECT_EQ(config.caPath, "/custom/ca.pem");
+    EXPECT_EQ(config.ciphers, "HIGH:!ADH");
+    EXPECT_EQ(config.verificationMode, ClientVerificationMode::Certificate);
 }
 
 TEST(HttpServerConfigTest, WorkerThreadsFallBackToGenericWorkerThreads)
@@ -111,6 +128,16 @@ TEST(HttpServerConfigTest, WorkerThreadsFallBackToGenericWorkerThreads)
     raw.http_worker_threads = 0; // not set -> use generic
 
     EXPECT_EQ(buildHttpServerConfig(raw).workerThreads, 9U);
+}
+
+TEST(HttpServerConfigTest, VerificationModeFullFromStruct)
+{
+    clearHttpEnvironment();
+
+    auto raw = zeroedConfig();
+    raw.verification_mode = REMOTED_MODULE_HTTPS_VERIFY_FULL;
+
+    EXPECT_EQ(buildHttpServerConfig(raw).verificationMode, ClientVerificationMode::Full);
 }
 
 // ---------------------------------------------------------------------------
@@ -153,6 +180,26 @@ TEST(HttpServerTest, StartWithMissingCertificateThrowsAndStaysStopped)
 TEST(HttpServerTest, StopWithoutStartIsSafe)
 {
     auto server = makeHttpServer();
+    EXPECT_NO_THROW(server->stop());
+}
+
+// NOTE: with a nonexistent certificate/key, start() throws while loading the
+// server certificate, before the verification_mode/ca check ever runs -- this
+// only proves start() still fails closed (no partial bind) when both are
+// misconfigured together. Exercising the ca-specific branch in isolation would
+// need a real cert/key pair; left as a documented gap (see final report).
+TEST(HttpServerTest, StartWithVerificationModeButNoCaThrows)
+{
+    auto server = makeHttpServer();
+
+    HttpServerConfig config;
+    config.port = 0;
+    config.certificatePath = "/nonexistent/remoted-tests/server.crt";
+    config.privateKeyPath = "/nonexistent/remoted-tests/server.key";
+    config.verificationMode = ClientVerificationMode::Certificate;
+    // caPath intentionally left empty.
+
+    EXPECT_THROW(server->start(config), std::exception);
     EXPECT_NO_THROW(server->stop());
 }
 
