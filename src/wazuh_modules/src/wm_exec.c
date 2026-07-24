@@ -309,10 +309,72 @@ void wm_kill_children() {
 // Unix version ----------------------------------------------------------------
 
 #include <unistd.h>
+#include <spawn.h>
 
 #ifndef _GNU_SOURCE
 extern char ** environ;
 #endif
+
+// Build an environ copy with PATH prefixed by add_path, for posix_spawnp. Returns a NULL-terminated
+// vector the caller must free with wm_free_spawn_env(); returns NULL on failure. If add_path is NULL the
+// process environ is used directly (caller passes environ and does not free).
+static char ** wm_build_spawn_env(const char * add_path)
+{
+    if (add_path == NULL) {
+        return environ;
+    }
+
+    char new_path[OS_SIZE_6144];
+    const char * env_path = getenv("PATH");
+
+    if (!env_path) {
+        snprintf(new_path, sizeof(new_path), "PATH=%s", add_path);
+    } else {
+        const int n = snprintf(new_path, sizeof(new_path), "PATH=%s:%s", add_path, env_path);
+        if (n < 0 || (size_t)n >= sizeof(new_path)) {
+            mdebug1("at wm_exec(): new PATH too large; using existing environment.");
+            return environ;
+        }
+    }
+
+    size_t count = 0;
+    for (char ** e = environ; e && *e; e++) {
+        count++;
+    }
+
+    char ** envp = NULL;
+    os_calloc(count + 2, sizeof(char *), envp);
+
+    size_t j = 0;
+    bool replaced = false;
+    for (char ** e = environ; e && *e; e++) {
+        if (strncmp(*e, "PATH=", 5) == 0) {
+            os_strdup(new_path, envp[j]);
+            replaced = true;
+        } else {
+            os_strdup(*e, envp[j]);
+        }
+        j++;
+    }
+    if (!replaced) {
+        os_strdup(new_path, envp[j]);
+        j++;
+    }
+    envp[j] = NULL;
+    return envp;
+}
+
+static void wm_free_spawn_env(char ** envp, const char * add_path)
+{
+    // Only free when we actually allocated a copy (add_path != NULL).
+    if (add_path == NULL || envp == environ) {
+        return;
+    }
+    for (char ** e = envp; e && *e; e++) {
+        os_free(*e);
+    }
+    os_free(envp);
+}
 
 static void* reader(void *args);   // Reading thread's start point
 
@@ -320,6 +382,18 @@ static void* reader(void *args);   // Reading thread's start point
 
 int wm_exec(char *command, char **output, int *exitcode, int secs, const char * add_path)
 {
+    // Skip launching a command once shutdown has started (issue #37657): a bare fork()/posix_spawn in
+    // this multithreaded process takes the glibc malloc arena lock; if another thread holds it
+    // mid-allocation the launch blocks and, under load, freezes every allocating thread (malloc_atfork)
+    // for the whole command window - which is what stalled syscollector's bounded teardown. Not launching
+    // during shutdown closes that fork window from the first instant of SIGTERM; pending command checks
+    // simply re-run after the agent restarts.
+    if (wm_shutdown_requested) {
+        mdebug1("Shutdown in progress; not launching subprocess for command: '%s'", command ? command : "");
+        if (exitcode) { *exitcode = 0; }
+        return -1;
+    }
+
     char ** argv;
     pid_t pid;
     int pipe_fd[2];
@@ -343,90 +417,65 @@ int wm_exec(char *command, char **output, int *exitcode, int secs, const char * 
         w_descriptor_cloexec(pipe_fd[0]);
     }
 
-    // Fork
-
-    switch (pid = fork()) {
-    case -1:
-
-        // Error
-
-        merror("Cannot run a subprocess: %s (%d)", strerror(errno), errno);
-
-        if (output) {
-            close(pipe_fd[0]);
-            close(pipe_fd[1]);
-        }
-
+    // Launch the subprocess with posix_spawn instead of fork()+exec. A bare fork() in this multithreaded
+    // process takes the glibc malloc arena lock to snapshot the heap for the child; if another thread
+    // holds that lock mid-allocation, fork() blocks until it is released, which under load stalls the
+    // whole process (every thread that allocates parks in malloc_atfork) for as long as the command runs.
+    // That is the root cause of issue #37657 (a syscollector shutdown-timeout that was really an SCA
+    // command fork() deadlocking the allocator). posix_spawn does not run arbitrary code between the
+    // clone and the exec, so it avoids that deadlock. POSIX_SPAWN_SETPGROUP with pgroup 0 puts the child
+    // in its own process group, preserving the kill(-pid, ...) group-kill the timeout path relies on
+    // (SETSID would be cleaner but is glibc >= 2.26; the CentOS 7 target has glibc 2.17).
+    argv = w_strtok(command);
+    if (argv == NULL || argv[0] == NULL) {
+        merror("At wm_exec(): empty command.");
+        if (output) { close(pipe_fd[0]); close(pipe_fd[1]); }
+        free_strarray(argv);
         return -1;
+    }
 
-    case 0:
+    posix_spawn_file_actions_t actions;
+    posix_spawnattr_t attr;
+    posix_spawn_file_actions_init(&actions);
+    posix_spawnattr_init(&attr);
+    posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETPGROUP);
+    posix_spawnattr_setpgroup(&attr, 0);
 
-        // Child
+    // stdin from /dev/null
+    posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDWR, 0);
+    if (output) {
+        // stdout+stderr to the pipe write end; close both pipe fds in the child afterwards
+        posix_spawn_file_actions_adddup2(&actions, pipe_fd[1], STDOUT_FILENO);
+        posix_spawn_file_actions_adddup2(&actions, pipe_fd[1], STDERR_FILENO);
+        posix_spawn_file_actions_addclose(&actions, pipe_fd[0]);
+        posix_spawn_file_actions_addclose(&actions, pipe_fd[1]);
+    } else {
+        posix_spawn_file_actions_adddup2(&actions, STDIN_FILENO, STDOUT_FILENO);
+        posix_spawn_file_actions_adddup2(&actions, STDIN_FILENO, STDERR_FILENO);
+    }
 
-        // Add environment variable if exists
+    char ** envp = wm_build_spawn_env(add_path);
 
-        if (add_path != NULL) {
+    const int spawn_rc = posix_spawnp(&pid, argv[0], &actions, &attr, argv, envp);
 
-            char * new_path = NULL;
-            os_calloc(OS_SIZE_6144, sizeof(char), new_path);
-            char *env_path = getenv("PATH");
+    posix_spawn_file_actions_destroy(&actions);
+    posix_spawnattr_destroy(&attr);
+    wm_free_spawn_env(envp, add_path);
+    free_strarray(argv);
 
-            if (!env_path) {
-                snprintf(new_path, OS_SIZE_6144 - 1, "%s", add_path);
-            } else if (strlen(env_path) >= OS_SIZE_6144) {
-                merror("at wm_exec(): PATH environment variable too large.");
-            } else {
-                const int bytes_written = snprintf(new_path, OS_SIZE_6144, "%s:%s", add_path, env_path);
+    if (spawn_rc != 0) {
+        // Command not found / not executable / spawn failure. Mirror the previous EXECVE_ERROR path so
+        // callers that inspect the exit code keep the same contract.
+        mdebug1("Invalid command: '%s': (%d) %s", command, spawn_rc, strerror(spawn_rc));
+        if (output) { close(pipe_fd[0]); close(pipe_fd[1]); }
+        return -1;
+    }
 
-                if (bytes_written >= OS_SIZE_6144) {
-                    merror("at wm_exec(): New environment variable too large.");
-                }
-                else if (bytes_written < 0) {
-                    merror("at wm_exec(): New environment variable error: %d (%s).", errno, strerror(errno));
-                }
-            }
+    // NOTE: wm_task_nice (renice of the child) is not applied: posix_spawn has no portable nice attr on
+    // the glibc 2.17 target. Command scans are short and low-volume, so dropping the renice is acceptable;
+    // revisit if a future target provides POSIX_SPAWN_SETSCHEDULER or a nicer mechanism.
 
-            if (setenv("PATH", new_path, 1) < 0) {
-                merror("at wm_exec(): Unable to set new 'PATH' environment variable (%s).", strerror(errno));
-            }
-
-            char * new_env = getenv("PATH");
-            if (new_env != NULL) {
-                mdebug1("New 'PATH' environment variable set: '%s'", new_env);
-            }
-            os_free(new_path);
-        }
-
-        argv = w_strtok(command);
-
-        int fd = open("/dev/null", O_RDWR, 0);
-
-        if (fd < 0) {
-            merror_exit(FOPEN_ERROR, "/dev/null", errno, strerror(errno));
-        }
-
-        dup2(fd, STDIN_FILENO);
-
-        if (output) {
-            close(pipe_fd[0]);
-            dup2(pipe_fd[1], STDOUT_FILENO);
-            dup2(pipe_fd[1], STDERR_FILENO);
-            close(pipe_fd[1]);
-        } else {
-            dup2(fd, STDOUT_FILENO);
-            dup2(fd, STDERR_FILENO);
-        }
-
-        close(fd);
-
-        setsid();
-        if (nice(wm_task_nice)) {}
-        execvp(argv[0], argv);
-        _exit(EXECVE_ERROR);
-
-        break;
-
-    default:
+    {
 
         // Parent
 

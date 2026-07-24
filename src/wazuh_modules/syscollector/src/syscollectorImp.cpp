@@ -39,9 +39,20 @@
 constexpr int SYSCOLLECTOR_OS_MAXSTR = 6144;
 constexpr int SYSCOLLECTOR_OS_SOCKTERR = -2;
 
+// Runs a scan task, but first checks the stop flag: scan() holds m_scan_mutex for the whole scan, so a
+// stop requested mid-scan can only be honored between tasks. Skipping the remaining tasks once m_stopping
+// is set lets scan() (and with it syncLoop()) return promptly on shutdown instead of running every
+// collector to completion, which is what held m_scan_mutex - and therefore the shutdown - for tens of
+// seconds. The early-abort is gated on m_abortScanOnStop so the initial inventory scan always completes
+// (it must emit a full inventory); only later periodic scans abort mid-way on stop.
 #define TRY_CATCH_TASK(task)                                            \
 do                                                                      \
 {                                                                       \
+    if (m_abortScanOnStop.load() && m_stopping.load())                  \
+    {                                                                   \
+        m_logFunction(LOG_DEBUG, "Syscollector is stopping, skipping remaining scan tasks."); \
+        break;                                                          \
+    }                                                                   \
     try                                                                 \
     {                                                                   \
         task();                                                         \
@@ -691,6 +702,11 @@ bool Syscollector::handleNotifyDataClean()
 
 void Syscollector::quiesce()
 {
+    // Set the stop flag and wake syncLoop(). m_stopping is atomic, so it must be set WITHOUT taking
+    // m_scan_mutex: syncLoop() holds that mutex for the whole scan (all collectors run under it), so a
+    // scan in progress would block quiesce() for the full scan duration - tens of seconds - which is the
+    // very shutdown stall this must avoid. Setting the atomic first and then notifying lets scan() see
+    // the flag at its next stop checkpoint and bail out, and wakes syncLoop() from its interval wait.
     m_stopping = true;
     m_cv.notify_all();
 
@@ -1867,6 +1883,11 @@ void Syscollector::scan()
     {
         m_logFunction(LOG_DEBUG, "Initial Syscollector scan starting.");
     }
+
+    // Let the initial scan run to completion even if a stop arrives while it is in flight; only allow
+    // later scans to abort mid-way on stop (see TRY_CATCH_TASK). The first scan must publish a full
+    // inventory, and it is short under normal conditions.
+    m_abortScanOnStop = !isFirstScan;
 
     m_logFunction(LOG_INFO, "Starting evaluation.");
     TRY_CATCH_TASK(scanHardware);

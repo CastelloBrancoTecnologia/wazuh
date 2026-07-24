@@ -428,6 +428,10 @@ class EXPORTED Syscollector final
         bool                                                                     m_processes;
         bool                                                                     m_hotfixes;
         std::atomic<bool>                                                        m_stopping;
+        // When true, a stop requested mid-scan aborts the remaining collectors (see TRY_CATCH_TASK).
+        // Kept false during the initial inventory scan so the first scan always emits a full inventory
+        // even if a stop arrives while it runs; later (periodic) scans abort promptly on stop.
+        std::atomic<bool>                                                        m_abortScanOnStop {false};
         bool                                                                     m_initialized;
         bool                                                                     m_notify;
         std::atomic<bool>                                                        m_paused;

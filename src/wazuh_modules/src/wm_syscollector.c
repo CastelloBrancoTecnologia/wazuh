@@ -8,6 +8,10 @@
  * License (version 2) as published by the FSF - Free Software
  * Foundation.
  */
+// Required for pthread_timedjoin_np on Linux (GNU extension). Must precede any header include.
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include <stdlib.h>
 #include "wmodules_def.h"
 #include "syscollector.h"
@@ -32,6 +36,15 @@ extern size_t agcom_dispatch(char* command, char** output);
 #define SYS_SYNC_PROTOCOL_DB_PATH "queue/syscollector/db/syscollector_sync.db"
 #define SYS_SYNC_PROTOCOL_VD_DB_PATH "queue/syscollector/db/syscollector_vd_sync.db"
 #define SYS_SYNC_RETRIES 3
+
+// Bound for wm_sys_main() joining the inventory sync worker before it signals that shutdown is complete.
+// The worker returns promptly when idle or waiting on a sync ACK (the sync protocol's stop flag breaks
+// those waits), but if it is blocked in a socket op against an unreachable manager it can only unblock
+// when that socket times out (tens of seconds). Kept below the SHUTDOWN_WAIT_SECONDS outer wait in
+// wm_sys_stop() so the main thread stops waiting and signals sys_stop_condition before that outer wait
+// expires; otherwise both time out together and the "Timeout waiting for Syscollector to complete
+// shutdown" warning still fires. The worker is a daemon thread, so it is reaped when the process exits.
+#define WM_SYS_SYNC_WORKER_JOIN_SECS 5
 
 // Global flag to stop sync module
 static volatile int sync_module_running = 0;
@@ -765,19 +778,51 @@ void* wm_sys_main(wm_sys_t* sys)
     // (e.g., all collectors disabled) without wm_sys_stop() being called first.
     sync_module_running = 0;
 
-    // Wait for the inventory sync worker thread to finish before signaling that
-    // resources can be released.
-#ifndef WIN32
+    // Wait for the inventory sync worker thread to finish before signaling that resources can be
+    // released, but bound the wait: a sync in-flight against an unreachable manager can sit its full
+    // response timeout (tens of seconds), which must not hold up the shutdown. If the worker does not
+    // exit within the bound, stop waiting for it and proceed; it is reaped when the process exits.
+#if defined(__linux__)
+    // Linux: bound the wait with pthread_timedjoin_np (glibc GNU extension, enabled via _GNU_SOURCE above).
     if (sync_worker_thread_initialized)
     {
         sync_worker_thread_initialized = false;
-        pthread_join(sync_worker_thread, NULL);
+
+        struct timespec join_deadline;
+        clock_gettime(CLOCK_REALTIME, &join_deadline);
+        join_deadline.tv_sec += WM_SYS_SYNC_WORKER_JOIN_SECS;
+
+        if (pthread_timedjoin_np(sync_worker_thread, NULL, &join_deadline) == ETIMEDOUT)
+        {
+            mtwarn(WM_SYS_LOGTAG,
+                   "Inventory sync worker did not exit within %d seconds; proceeding with shutdown.",
+                   WM_SYS_SYNC_WORKER_JOIN_SECS);
+            pthread_detach(sync_worker_thread);
+        }
+    }
+#elif !defined(WIN32)
+    // macOS / other POSIX: pthread_timedjoin_np is not available. The worker is a daemon thread that
+    // unblocks on the sync protocol's stop flag and is reaped when the process exits, so detach it and
+    // proceed rather than risk an unbounded pthread_join holding up shutdown against an unreachable
+    // manager. The fork() malloc-stall this PR targets is Linux-glibc-specific, so no bounded join is
+    // needed here.
+    if (sync_worker_thread_initialized)
+    {
+        sync_worker_thread_initialized = false;
+        pthread_detach(sync_worker_thread);
     }
 #else
     if (sync_worker_thread_initialized && sync_worker_thread != NULL)
     {
         sync_worker_thread_initialized = false;
-        WaitForSingleObject(sync_worker_thread, INFINITE);
+
+        if (WaitForSingleObject(sync_worker_thread, WM_SYS_SYNC_WORKER_JOIN_SECS * 1000) == WAIT_TIMEOUT)
+        {
+            mtwarn(WM_SYS_LOGTAG,
+                   "Inventory sync worker did not exit within %d seconds; proceeding with shutdown.",
+                   WM_SYS_SYNC_WORKER_JOIN_SECS);
+        }
+
         CloseHandle(sync_worker_thread);
         sync_worker_thread = NULL;
     }
