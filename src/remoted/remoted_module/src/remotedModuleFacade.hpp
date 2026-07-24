@@ -19,9 +19,12 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
+#include <string>
 #include <thread>
 
 #include "auth/keystore.hpp"
+#include "downstream/deferredWorkLimiter.hpp"
 #include "endpoints/authGateway.hpp"
 #include "http_server/IHttpServer.hpp"
 #include "http_server/httpServerConfig.hpp"
@@ -34,6 +37,10 @@ constexpr auto REMOTED_MODULE_LOGTAG {"wazuh-manager-remoted:communication"}; //
 
 // Heartbeat period for the skeleton worker loop.
 constexpr auto REMOTED_MODULE_HEARTBEAT_SECS {60};
+
+// Default cap on requests parked awaiting a downstream service (used when the caller leaves
+// remoted_module_config_t::max_deferred_requests <= 0).
+constexpr int REMOTED_MODULE_DEFAULT_MAX_DEFERRED {256};
 
 /**
  * @brief Internal engine of the remoted module.
@@ -136,27 +143,55 @@ private:
         m_keystore = std::make_shared<remoted::auth::Keystore>();
         m_authGateway = std::make_unique<remoted::endpoints::AuthGateway>(remoted::auth::AuthConfig {}, m_keystore);
 
-        // Unauthenticated health probe (no request body, no auth).
+        // Deferred-work limiter: bounds requests parked awaiting a downstream service. A slot is
+        // held from the moment a request enters the deferred stage until its reply is delivered;
+        // when full, the endpoint sheds load with 503 + Retry-After (the second half of the
+        // two-phase backpressure -- the byte budget covers receive+send, this covers the wait).
+        const auto maxDeferred = m_config.max_deferred_requests > 0
+                                     ? static_cast<std::size_t>(m_config.max_deferred_requests)
+                                     : static_cast<std::size_t>(REMOTED_MODULE_DEFAULT_MAX_DEFERRED);
+        m_deferredLimiter = std::make_shared<remoted::downstream::DeferredWorkLimiter>(maxDeferred);
+
+        // Unauthenticated health probe (no request body, no auth). Exempt from the in-flight
+        // byte budget (countAgainstBudget=false) so liveness stays 200 even under memory pressure.
         m_httpServer->addRoute(
             remoted::http::Method::Get,
             "/",
             [](std::shared_ptr<const remoted::http::HttpRequest>,
                std::shared_ptr<remoted::http::IHttpResponder> responder)
-            { responder->send(remoted::http::HttpResponse::json(200, R"({"status":"ok","module":"remoted"})")); });
+            { responder->send(remoted::http::HttpResponse::json(200, R"({"status":"ok","module":"remoted"})")); },
+            /*countAgainstBudget=*/false);
 
-        // Dummy /stateless: the gateway runs the full AES-CMAC validation and
-        // only calls this handler once auth succeeds. It intentionally does NOT
-        // parse the H/E payload or ingest anything -- it just validates and
-        // returns 200. The 400/401/413 rejections are produced by the gateway.
-        // TODO: parse the H/E payload's header (a JSON library is needed) and
-        // check its embedded agent id against AuthenticatedRequest::agentId,
-        // rejecting a mismatch with AuthError::PayloadAgentMismatch.
-        m_authGateway->addAuthenticatedRoute(*m_httpServer,
-                                             remoted::http::Method::Post,
-                                             "/stateless",
-                                             [](std::shared_ptr<const remoted::auth::AuthenticatedRequest>,
-                                                std::shared_ptr<remoted::http::IHttpResponder> responder)
-                                             { responder->send(remoted::http::HttpResponse {200, "", {}}); });
+        // Dummy /stateless: the gateway runs the full AES-CMAC validation and only calls this
+        // handler once auth succeeds. It acquires a deferred-work slot (503 + Retry-After when the
+        // limit is reached), then -- for now -- just validates and returns 200 without parsing or
+        // ingesting the H/E payload; the slot releases as the handler returns.
+        // TODO (item 4): forward the payload to the downstream service (queue-http.sock,
+        // POST /events/enriched), hold the slot across the async wait, and reply 2xx/4xx/503 from
+        // the downstream response. Also validate the payload's embedded agent id against
+        // AuthenticatedRequest::agentId (AuthError::PayloadAgentMismatch). The 400/401/413
+        // rejections are produced by the gateway.
+        const auto retryAfterSeconds = config.retryAfterSeconds;
+        auto deferredLimiter = m_deferredLimiter;
+        m_authGateway->addAuthenticatedRoute(
+            *m_httpServer,
+            remoted::http::Method::Post,
+            "/stateless",
+            [deferredLimiter, retryAfterSeconds](std::shared_ptr<const remoted::auth::AuthenticatedRequest>,
+                                                 std::shared_ptr<remoted::http::IHttpResponder> responder)
+            {
+                auto slot = deferredLimiter->tryAcquire();
+                if (!slot)
+                {
+                    remoted::http::HttpResponse busy {503, R"({"error":"Service unavailable","code":503})", {}};
+                    busy.headers.emplace_back("Content-Type", "application/json");
+                    busy.headers.emplace_back("Retry-After", std::to_string(retryAfterSeconds));
+                    responder->send(std::move(busy));
+                    return;
+                }
+
+                responder->send(remoted::http::HttpResponse {200, "", {}});
+            });
 
         m_httpServer->start(config);
     }
@@ -225,6 +260,7 @@ private:
     std::unique_ptr<remoted::http::IHttpServer> m_httpServer;       ///< HTTPS transport (behind our interface).
     std::shared_ptr<remoted::auth::IAgentKeystore> m_keystore;      ///< Agent AES-key lookup (client.keys).
     std::unique_ptr<remoted::endpoints::AuthGateway> m_authGateway; ///< Auth layer wired onto m_httpServer.
+    std::shared_ptr<remoted::downstream::DeferredWorkLimiter> m_deferredLimiter; ///< Bounds parked downstream work.
 };
 
 #endif // _REMOTED_MODULE_FACADE_HPP

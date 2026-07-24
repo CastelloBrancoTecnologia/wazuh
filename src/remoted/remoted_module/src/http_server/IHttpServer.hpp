@@ -122,10 +122,12 @@ namespace remoted::http
         std::size_t ioThreads {2};                     ///< RESTinio/asio I/O threads (accept + read/write).
         std::size_t workerThreads {4};                 ///< Handler worker-pool size (blocking work offload).
         std::size_t maxBodySize {16U * 1024U * 1024U}; ///< Transport hard cap (backstop above the auth body limit).
-        /// Max in-flight (unprocessed) request payload bytes before new requests get 429. 0 disables the limit.
+        /// Max in-flight (unprocessed) request payload bytes before new requests get 503. 0 disables the limit.
         std::size_t maxInFlightBytes {256U * 1024U * 1024U};
         /// Max simultaneous TCP connections (bounds the read-phase peak: maxParallelConnections * maxBodySize).
         std::size_t maxParallelConnections {512};
+        /// Retry-After value (seconds) sent with capacity-shedding 503 responses.
+        unsigned int retryAfterSeconds {2};
     };
 
     /**
@@ -143,11 +145,15 @@ namespace remoted::http
         /**
          * @brief Register a route. Must be called before start().
          *
-         * @param method  HTTP verb to match.
-         * @param path    Path to match (implementation routing syntax).
-         * @param handler Handler invoked on a match.
+         * @param method            HTTP verb to match.
+         * @param path              Path to match (implementation routing syntax).
+         * @param handler           Handler invoked on a match.
+         * @param countAgainstBudget When false, the route is exempt from the in-flight byte budget
+         *                           (no reservation, never shed with 503). Use for tiny liveness
+         *                           probes so they stay available under memory pressure.
          */
-        virtual void addRoute(Method method, const std::string& path, RouteHandler handler) = 0;
+        virtual void
+        addRoute(Method method, const std::string& path, RouteHandler handler, bool countAgainstBudget = true) = 0;
 
         /**
          * @brief Start listening. Throws on bind/TLS/configuration failure.

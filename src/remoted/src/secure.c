@@ -303,12 +303,16 @@ void HandleSecure()
         // own classic TCP/UDP port, already bound by the time we get here). Left at 0
         // so the module falls back to WAZUH_REMOTED_HTTPS_PORT/its own default.
         // rm_config.max_inflight_bytes caps the HTTPS server's in-flight (unprocessed)
-        // request payload before it replies 429. NOT logr.queue_size (that is an event
-        // COUNT, not bytes).
+        // request payload before it sheds load with 503. NOT logr.queue_size (that is an
+        // event COUNT, not bytes).
         rm_config.max_inflight_bytes = (256 * 1024 * 1024); // 256 MiB
         // rm_config.max_parallel_connections caps simultaneous HTTPS connections, bounding the
         // read-phase memory peak (~ max_parallel_connections * max body size).
         rm_config.max_parallel_connections = 512;
+        // rm_config.max_deferred_requests caps requests parked awaiting a downstream service
+        // (503 over it); rm_config.retry_after_seconds is the Retry-After sent with capacity 503s.
+        rm_config.max_deferred_requests = 256;
+        rm_config.retry_after_seconds = 2;
         rm_config.worker_node = logr.worker_node;
 
         char *rm_cluster_name = get_cluster_name();

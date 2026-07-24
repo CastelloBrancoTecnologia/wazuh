@@ -87,7 +87,7 @@ collapse to a **single generic `401`** so a client cannot tell which specific ch
 | Unsupported `protocol-version` | `400` | `Unsupported protocol-version` |
 | Missing / malformed `Authorization`, unknown agent, unusable key, expired or future timestamp, invalid MAC | `401` | `Invalid client authentication` |
 | Body exceeds the auth body limit (10 MiB) | `413` | `Request payload is too large` |
-| In-flight payload budget exhausted (server backpressure) | `429` | `Too many requests` |
+| Out of capacity: in-flight byte budget exhausted, or too many requests awaiting downstream (+ `Retry-After`) | `503` | `Service unavailable` |
 | Endpoint handler raised an unexpected error | `500` | `Internal server error` |
 
 > **Planned / not yet implemented:** H/E batch validation (`400 Invalid event batch`) and the
@@ -98,9 +98,11 @@ collapse to a **single generic `401`** so a client cannot tell which specific ch
 Requests larger than the 16 MiB transport cap are dropped at the TLS/HTTP layer (the connection is
 closed) before authentication runs, so they never receive a clean `413`.
 
-The server also bounds the total in-flight (unprocessed) request payload in memory. When that budget
-is exhausted, new requests are shed with `429` (and the connection is closed) instead of being
-queued — backpressure that keeps memory bounded under bursts. See the memory settings below.
+The server bounds capacity in two phases and sheds excess load with **`503 Service Unavailable` +
+`Retry-After`** (server-side load-shedding, not per-client rate-limiting; the connection is closed):
+the **in-flight byte budget** bounds total unprocessed payload in memory, and the **deferred-work
+limiter** bounds how many requests are parked awaiting a downstream service. The liveness `GET /` is
+exempt from the byte budget, so it stays `200` under pressure. See the memory settings below.
 
 ## Endpoints
 
@@ -116,9 +118,10 @@ The machine-readable contract is published as OpenAPI — see the
 
 The transport/TLS settings resolve as **caller value (C-ABI struct) → environment variable →
 built-in default**; `remoted` leaves those C-ABI fields unset today, so in practice they come from
-the environment or the defaults below. The **memory-management** settings (`max_inflight_bytes`,
-`max_parallel_connections`) are driven by `remoted`'s config struct directly (→ built-in default
-when unset) and are deliberately **not** env-driven.
+the environment or the defaults below. The **memory-management / capacity** settings
+(`max_inflight_bytes`, `max_parallel_connections`, `max_deferred_requests`, `retry_after_seconds`)
+are driven by `remoted`'s config struct directly (→ built-in default when unset) and are deliberately
+**not** env-driven.
 
 | Setting | Default | Source |
 |---|---|---|
@@ -127,15 +130,19 @@ when unset) and are deliberately **not** env-driven.
 | I/O threads | `2` | env `WAZUH_REMOTED_HTTPS_IO_THREADS` |
 | Handler worker threads | `4` | env `WAZUH_REMOTED_HTTPS_WORKER_THREADS` |
 | Transport max body size | `16 MiB` | env `WAZUH_REMOTED_HTTPS_MAX_BODY_SIZE` |
-| Max in-flight payload bytes (→ `429`) | `256 MiB` | remoted config `max_inflight_bytes` |
+| Max in-flight payload bytes (→ `503`) | `256 MiB` | remoted config `max_inflight_bytes` |
 | Max simultaneous connections | `512` | remoted config `max_parallel_connections` |
+| Max deferred requests awaiting downstream (→ `503`) | `256` | remoted config `max_deferred_requests` |
+| `Retry-After` on capacity `503`s (seconds) | `2` | remoted config `retry_after_seconds` |
 | TLS certificate chain | `/etc/remoted-https/server.crt` | env `WAZUH_REMOTED_HTTPS_CERTIFICATE` |
 | TLS private key | `/etc/remoted-https/server.key` | env `WAZUH_REMOTED_HTTPS_PRIVATE_KEY` |
 
-The memory limits are a **layered** control: the transport max body size caps a single request's
-peak (RESTinio rejects an oversized `Content-Length` early by closing the connection), the max
-connections caps how many bodies can be read at once (peak ≈ max connections × max body size), and
-the in-flight byte budget caps the total of accepted-but-unprocessed payloads (→ `429`).
+The capacity limits are **layered**: the transport max body size caps a single request's peak
+(RESTinio rejects an oversized `Content-Length` early by closing the connection), the max connections
+caps how many bodies can be read at once (peak ≈ max connections × max body size), the in-flight byte
+budget caps the total accepted-but-unprocessed payload in memory, and the deferred-request limiter
+caps how many requests are parked awaiting a downstream service. Exhausting either budget → `503` +
+`Retry-After` (the liveness `GET /` is exempt from the byte budget).
 
 > There is no `ossec.conf` (`<remote>`) setting for the HTTPS listener yet: the memory limits are
 > set by `remoted` in `secure.c`, while the transport/TLS knobs come from the environment variables

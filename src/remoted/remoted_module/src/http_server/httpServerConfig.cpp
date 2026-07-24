@@ -30,12 +30,15 @@ namespace
 
     // Global cap on in-flight (unprocessed) request payload bytes. Bounds the worker-pool
     // queue + handlers + deferred responses so a burst can't grow memory without limit;
-    // over it, new requests get 429.
+    // over it, new requests get 503.
     constexpr std::size_t DEFAULT_MAX_INFLIGHT_BYTES {256U * 1024U * 1024U};
 
     // Max simultaneous TCP connections. With DEFAULT_MAX_BODY_SIZE it bounds the read-phase
     // peak (bodies being received before they reach the budget) to conns * max_body_size.
     constexpr std::size_t DEFAULT_MAX_PARALLEL_CONNECTIONS {512};
+
+    // Retry-After (seconds) sent with capacity-shedding 503 responses.
+    constexpr unsigned int DEFAULT_RETRY_AFTER_SECONDS {2};
 
     // These paths are evaluated after remoted has entered its chroot.
     // Host paths: /var/ossec/etc/remoted-https/server.{crt,key}
@@ -130,6 +133,10 @@ namespace remoted::http
         result.maxParallelConnections = config.max_parallel_connections > 0
                                             ? static_cast<std::size_t>(config.max_parallel_connections)
                                             : DEFAULT_MAX_PARALLEL_CONNECTIONS;
+
+        result.retryAfterSeconds = config.retry_after_seconds > 0
+                                       ? static_cast<unsigned int>(config.retry_after_seconds)
+                                       : DEFAULT_RETRY_AFTER_SECONDS;
 
         result.certificatePath =
             config.certificate_path[0] != '\0'

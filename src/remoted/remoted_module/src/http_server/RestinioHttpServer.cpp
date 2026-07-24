@@ -204,6 +204,7 @@ namespace
         remoted::http::Method method;
         std::string path;
         remoted::http::RouteHandler handler;
+        bool countAgainstBudget {true}; ///< When false, exempt from the in-flight byte budget (never 503'd).
     };
 } // namespace
 
@@ -231,29 +232,39 @@ namespace remoted::http
                 auto* budget = m_budget.get();
                 auto handler = route.handler;
                 const auto method = route.method;
+                const auto countAgainstBudget = route.countAgainstBudget;
+                const auto retryAfter = m_config.retryAfterSeconds;
 
                 requestRouter->add_handler(
                     toRestinioMethod(method),
                     route.path,
-                    [pool, budget, handler, method](auto request, auto) -> restinio::request_handling_status_t
+                    [pool, budget, handler, method, countAgainstBudget, retryAfter](
+                        auto request, auto) -> restinio::request_handling_status_t
                     {
-                        // Reserve the request's payload against the global in-flight budget
-                        // before doing anything else. If it's exhausted, shed load with 429
-                        // instead of letting the worker-pool queue grow without bound.
-                        auto reservation = budget->tryReserve(request->body().size() + PER_REQUEST_OVERHEAD);
-                        if (!reservation)
+                        // Reserve the request's payload against the global in-flight budget before
+                        // doing anything else. If it's exhausted, shed load with 503 + Retry-After
+                        // instead of letting the worker-pool queue grow without bound. Routes flagged
+                        // exempt (e.g. the liveness probe) skip the budget entirely.
+                        InFlightBudget::Reservation reservation;
+                        if (countAgainstBudget)
                         {
-                            return request->create_response(restinio::status_too_many_requests())
-                                .append_header(restinio::http_field::content_type, "application/json")
-                                .set_body(R"({"error":"Too many requests","code":429})")
-                                .connection_close()
-                                .done();
+                            auto reserved = budget->tryReserve(request->body().size() + PER_REQUEST_OVERHEAD);
+                            if (!reserved)
+                            {
+                                return request->create_response(restinio::status_service_unavailable())
+                                    .append_header(restinio::http_field::content_type, "application/json")
+                                    .append_header(restinio::http_field::retry_after, std::to_string(retryAfter))
+                                    .set_body(R"({"error":"Service unavailable","code":503})")
+                                    .connection_close()
+                                    .done();
+                            }
+                            reservation = std::move(*reserved);
                         }
 
-                        // Copy the payload ONCE into our own buffer (owned by the context)
-                        // and attach the reservation. This is the single resident copy.
+                        // Copy the payload ONCE into our own buffer (owned by the context) and attach
+                        // the reservation (empty/no-op for exempt routes). This is the single resident copy.
                         auto context = std::make_shared<RequestContext>(
-                            RequestContext {makeHttpRequest(method, request), std::move(*reservation)});
+                            RequestContext {makeHttpRequest(method, request), std::move(reservation)});
 
                         // Create the response builder up-front (moves the connection out of
                         // the request), then drop the RESTinio handle right here -- freeing
@@ -303,7 +314,8 @@ namespace remoted::http
         stop();
     }
 
-    void RestinioHttpServer::addRoute(Method method, const std::string& path, RouteHandler handler)
+    void
+    RestinioHttpServer::addRoute(Method method, const std::string& path, RouteHandler handler, bool countAgainstBudget)
     {
         std::lock_guard<std::mutex> lock {m_impl->m_mutex};
 
@@ -312,7 +324,7 @@ namespace remoted::http
             throw std::logic_error("Cannot register a route while the HTTP server is running");
         }
 
-        m_impl->m_routes.push_back(Route {method, path, std::move(handler)});
+        m_impl->m_routes.push_back(Route {method, path, std::move(handler), countAgainstBudget});
     }
 
     void RestinioHttpServer::start(const HttpServerConfig& config)

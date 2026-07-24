@@ -36,7 +36,8 @@ namespace
     class FakeHttpServer final : public IHttpServer
     {
     public:
-        void addRoute(Method method, const std::string& path, RouteHandler handler) override
+        void
+        addRoute(Method method, const std::string& path, RouteHandler handler, bool /*countAgainstBudget*/) override
         {
             m_routes[{method, path}] = std::move(handler);
         }

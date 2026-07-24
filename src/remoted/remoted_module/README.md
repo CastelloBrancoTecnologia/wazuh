@@ -60,14 +60,16 @@ src/http_server/
   bound memory:
     1. **In-flight byte budget** — the transport reserves each request's payload (`body + a small
        per-request overhead`) against a global budget *before* handing it to the worker pool. When
-       the budget is exhausted the request is rejected with **`429 Too Many Requests`** instead of
-       queueing, giving the backpressure the raw asio pool lacks. The reservation is an RAII token
-       living in the request's shared context alongside the single payload copy; it is released the
-       instant the context's last owner drops it. The **handler controls that**: dropping the request
-       shared_ptr (or calling `AuthenticatedRequest::payload.release()`) frees the payload buffer AND
-       the reservation together — even while a deferred reply is still outstanding, since the
-       responder no longer co-owns the buffer (see *Single-copy payload*). Configured via remoted
-       (`max_inflight_bytes`).
+       the budget is exhausted the request is shed with **`503 Service Unavailable` + `Retry-After`**
+       (server-capacity load-shedding, not per-client rate-limiting) instead of queueing, giving the
+       backpressure the raw asio pool lacks. The reservation is an RAII token living in the request's
+       shared context alongside the single payload copy; it is released the instant the context's
+       last owner drops it. The **handler controls that**: dropping the request shared_ptr (or calling
+       `AuthenticatedRequest::payload.release()`) frees the payload buffer AND the reservation together
+       — even while a deferred reply is still outstanding, since the responder no longer co-owns the
+       buffer (see *Single-copy payload*). Configured via remoted (`max_inflight_bytes`). Routes
+       registered with `countAgainstBudget=false` (the liveness `GET /`) are **exempt**, so the probe
+       stays `200` under memory pressure instead of being shed (which would make an LB pull the node).
     2. **`maxBodySize`** — per-request read-phase cap (RESTinio rejects an oversized `Content-Length`
        early by closing the connection). *Note:* RESTinio 0.7.9 has no dynamic pre-body hook, so the
        budget is charged once the body is already buffered; `maxBodySize` is what bounds a single
@@ -75,6 +77,12 @@ src/http_server/
     3. **`maxParallelConnections`** — bounds simultaneous connections, so the read-phase peak (bodies
        still arriving, before they reach the budget) is bounded by `maxParallelConnections *
        maxBodySize`.
+    4. **Deferred-work limiter** (`max_deferred_requests`) — a **count**-based sibling of the byte
+       budget (`downstream/deferredWorkLimiter.hpp`) that bounds how many requests are **parked
+       awaiting a downstream service**. A `Slot` is acquired before forwarding and held (RAII) until
+       the reply is sent; when full, the endpoint sheds with the same **`503 + Retry-After`**. This is
+       the second phase of a two-phase backpressure: the byte budget covers *receive + send* (and is
+       released once the payload has been sent), the deferred limiter covers *the wait*.
 - **Single-copy payload + early release:** the payload is copied exactly **once** — into the shared
   `RequestContext`. RESTinio's original buffer is freed on the I/O thread right after (the responder
   is a pre-created `response_builder` that no longer holds the request handle), the auth middleware
@@ -84,13 +92,14 @@ src/http_server/
   `payload.release()` (or dropping the request) drops the buffer + reservation while the responder
   survives to answer the agent when a downstream service responds. The small identity fields
   (`agentId`, `method`, `requestTarget`) are owned, so they outlive an early release.
-  > Backpressure caveat: releasing the budget at forward means a request *parked waiting on a
-  > downstream service* no longer counts against `max_inflight_bytes`. A separate cap on outstanding
-  > deferred work (→ 429/503) is a planned follow-up; `maxParallelConnections` is a partial backstop.
+  > Because the byte budget is released at forward, a request *parked waiting on a downstream service*
+  > no longer counts against `max_inflight_bytes` — the **deferred-work limiter** (above) is what
+  > bounds that phase.
 - **Configuration** (via the C-ABI struct; each numeric field falls back to a built-in default when
   `<=0`): `port`, `certificate_path`, `private_key_path`, `io_threads`, `http_worker_threads`,
-  `max_inflight_bytes` (bytes; default 256 MiB) and `max_parallel_connections` (default 512). The
-  two memory-management fields come from remoted's config **only** — deliberately not env-driven.
+  `max_inflight_bytes` (bytes; default 256 MiB), `max_parallel_connections` (default 512),
+  `max_deferred_requests` (default 256) and `retry_after_seconds` (default 2). The
+  memory-management fields come from remoted's config **only** — deliberately not env-driven.
   The transport clamps the budget up to at least one max-size request so a too-small value can't
   reject everything.
   Legacy environment overrides (transport/TLS knobs only, slated for deprecation):
@@ -127,12 +136,38 @@ src/endpoints/
   always synchronous — AES-CMAC over CPU, off the I/O threads), maps any `AuthError` through
   `publicErrorFor()` to the client status/message on failure, and on success calls the handler with
   the verified `AuthenticatedRequest` and the responder. The facade registers a **dummy
-  `POST /stateless`** this way: it validates the request (auth only) and answers `200` **without**
-  parsing the H/E payload or ingesting anything; `400`/`401`/`413` come straight from the gateway.
+  `POST /stateless`** this way: it acquires a deferred-work slot (`503 + Retry-After` when full),
+  then validates the request (auth only) and answers `200` **without** parsing the H/E payload or
+  ingesting anything; `400`/`401`/`413` come straight from the gateway.
 - **Handler exceptions → 500:** if an endpoint handler throws, the gateway catches it, logs a
   warning and answers `500` (`{"error":"Internal server error","code":500}`), so an exception never
   escapes onto the worker-pool thread (which would `std::terminate`). The responder's send-once
   guarantee makes the 500 a no-op if the handler had already replied.
+
+## Planned: deferred forwarding (async UDS) — `src/downstream/`
+
+Several endpoints will process a request, forward it to another service over a Unix-domain HTTP
+socket, and reply to the agent once that service answers. The confirmed first target is the engine's
+event ingress — `queue/sockets/queue-http.sock`, `POST /events/enriched` (HTTP over UDS; replies
+`200` accepted / `400` bad batch / `500` orchestrator down) — and a `/stateless` body already **is**
+the H/E batch it expects, so the forwarder is near pass-through with auth in front.
+
+Only `deferredWorkLimiter.hpp` exists today; the rest is designed but not yet implemented:
+
+- **`IDownstreamClient`** (interface) — `sendAsync(request, bodyKeepAlive, onComplete)`. Chosen tech:
+  **async on standalone Asio** (`asio::local::stream_protocol`), request framed by hand, response
+  parsed with the vendored **llhttp**. It is the only option that (a) frees the payload the moment the
+  **send** completes (not the round-trip), (b) parks **no** thread per in-flight request (one small
+  `io_context` serves thousands), and (c) sends **zero-copy** from our single buffer. The client holds
+  `bodyKeepAlive` only until the write completes, then drops it → the payload + byte budget are freed.
+- **`DeferredForwarder`** — acquires a `DeferredWorkLimiter::Slot` (→ `503 + Retry-After` when full),
+  calls the client, and on completion maps the downstream result to the client response via a
+  per-endpoint mapper, then replies and releases the slot. Default mapper: send/connect/timeout →
+  `503 + Retry-After`; downstream `2xx` → `202 Accepted`; `4xx` → `4xx` (neutral body); `5xx` →
+  `503 + Retry-After`.
+- **Lifecycle**: the async client owns its own `io_context` + thread(s) (RESTinio keeps its loop
+  private), started/stopped with the module. The builder-only responder is thread-safe, so the reply
+  is delivered from the client's completion thread.
 
 ## Agent<->manager auth middleware (`src/auth/`)
 
@@ -190,8 +225,9 @@ Unit tests (built when `UNIT_TEST` is enabled) live in `test/unit/`: `remotedMod
 (C-ABI black-box), `httpServer_test.cpp` (transport config incl. in-flight-budget/max-connections
 resolution + responder contract incl. a shared request surviving a deferred handler),
 `inFlightBudget_test.cpp` (reserve/release accounting, exhaustion, RAII move-once, disabled mode,
-concurrency), `payload_test.cpp` (zero-copy `Payload`: view validity, keep-alive pinning, explicit
-`release()` + RAII), `authGateway_test.cpp` (gateway: 400/401 paths, valid-auth success + payload
+concurrency), `deferredWorkLimiter_test.cpp` (count-based limiter: acquire-to-capacity, RAII/move
+release, disabled mode, concurrency), `payload_test.cpp` (zero-copy `Payload`: view validity,
+keep-alive pinning, explicit `release()` + RAII), `authGateway_test.cpp` (gateway: 400/401 paths, valid-auth success + payload
 view, payload outliving dispatch + release keeping metadata, handler-exception → 500), plus the auth
 core `cmac_test.cpp`, `authMiddleware_test.cpp`, `keystore_test.cpp`.
 
