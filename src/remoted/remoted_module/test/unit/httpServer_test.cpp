@@ -80,21 +80,8 @@ TEST(HttpServerConfigTest, DefaultsWhenEmpty)
     EXPECT_EQ(config.workerThreads, 4U);
     EXPECT_EQ(config.maxInFlightBytes, 256U * 1024U * 1024U);
     EXPECT_EQ(config.maxParallelConnections, 512U);
-    EXPECT_EQ(config.retryAfterSeconds, 2U);
     EXPECT_EQ(config.certificatePath, "/etc/remoted-https/server.crt");
     EXPECT_EQ(config.privateKeyPath, "/etc/remoted-https/server.key");
-}
-
-TEST(HttpServerConfigTest, RetryAfterStructWinsElseDefault)
-{
-    clearHttpEnvironment();
-
-    auto raw = zeroedConfig();
-    raw.retry_after_seconds = 15;
-    EXPECT_EQ(buildHttpServerConfig(raw).retryAfterSeconds, 15U);
-
-    raw.retry_after_seconds = 0; // unset -> default
-    EXPECT_EQ(buildHttpServerConfig(raw).retryAfterSeconds, 2U);
 }
 
 TEST(HttpServerConfigTest, InFlightBytesStructWinsElseDefault)

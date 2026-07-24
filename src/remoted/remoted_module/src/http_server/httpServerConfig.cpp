@@ -37,9 +37,6 @@ namespace
     // peak (bodies being received before they reach the budget) to conns * max_body_size.
     constexpr std::size_t DEFAULT_MAX_PARALLEL_CONNECTIONS {512};
 
-    // Retry-After (seconds) sent with capacity-shedding 503 responses.
-    constexpr unsigned int DEFAULT_RETRY_AFTER_SECONDS {2};
-
     // These paths are evaluated after remoted has entered its chroot.
     // Host paths: /var/ossec/etc/remoted-https/server.{crt,key}
     constexpr auto DEFAULT_CERTIFICATE_PATH {"/etc/remoted-https/server.crt"};
@@ -133,10 +130,6 @@ namespace remoted::http
         result.maxParallelConnections = config.max_parallel_connections > 0
                                             ? static_cast<std::size_t>(config.max_parallel_connections)
                                             : DEFAULT_MAX_PARALLEL_CONNECTIONS;
-
-        result.retryAfterSeconds = config.retry_after_seconds > 0
-                                       ? static_cast<unsigned int>(config.retry_after_seconds)
-                                       : DEFAULT_RETRY_AFTER_SECONDS;
 
         result.certificatePath =
             config.certificate_path[0] != '\0'

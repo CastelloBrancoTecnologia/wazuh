@@ -24,7 +24,10 @@
 #include <thread>
 
 #include "auth/keystore.hpp"
+#include "downstream/asioUdsHttpClient.hpp"
+#include "downstream/deferredForwarder.hpp"
 #include "downstream/deferredWorkLimiter.hpp"
+#include "downstream/downstreamConfig.hpp"
 #include "endpoints/authGateway.hpp"
 #include "http_server/IHttpServer.hpp"
 #include "http_server/httpServerConfig.hpp"
@@ -108,6 +111,15 @@ public:
                 m_httpServer->stop();
                 m_httpServer.reset();
             }
+            // Stop the downstream client (aborts in-flight forwards) BEFORE destroying the forwarder,
+            // so no completion can post to the forwarder's post-processing pool after it is gone.
+            if (m_downstreamClient)
+            {
+                m_downstreamClient->stop();
+            }
+            m_forwarder.reset();
+            m_downstreamClient.reset();
+            m_deferredLimiter.reset();
             m_authGateway.reset();
             m_keystore.reset();
 
@@ -145,12 +157,23 @@ private:
 
         // Deferred-work limiter: bounds requests parked awaiting a downstream service. A slot is
         // held from the moment a request enters the deferred stage until its reply is delivered;
-        // when full, the endpoint sheds load with 503 + Retry-After (the second half of the
-        // two-phase backpressure -- the byte budget covers receive+send, this covers the wait).
+        // when full, the forwarder sheds load with a plain 503 (the agent runs its own retry) -- the
+        // second half of the two-phase backpressure (the byte budget covers receive+send, this the wait).
         const auto maxDeferred = m_config.max_deferred_requests > 0
                                      ? static_cast<std::size_t>(m_config.max_deferred_requests)
                                      : static_cast<std::size_t>(REMOTED_MODULE_DEFAULT_MAX_DEFERRED);
         m_deferredLimiter = std::make_shared<remoted::downstream::DeferredWorkLimiter>(maxDeferred);
+
+        // Async UDS client + forwarder for the deferred stage. The client owns its own io_context
+        // (RESTinio keeps its loop private); the forwarder owns a post-processing pool. Started here
+        // so it is ready to forward as soon as the server accepts.
+        const remoted::downstream::DownstreamConfig downstreamConfig {};
+        auto downstreamClient = std::make_shared<remoted::downstream::AsioUdsHttpClient>(downstreamConfig);
+        downstreamClient->start();
+        m_downstreamClient = downstreamClient;
+        m_forwarder = std::make_unique<remoted::downstream::DeferredForwarder>(
+            downstreamClient, m_deferredLimiter, downstreamConfig.postProcessThreads);
+        const std::string eventsSocketPath = downstreamConfig.eventsSocketPath;
 
         // Unauthenticated health probe (no request body, no auth). Exempt from the in-flight
         // byte budget (countAgainstBudget=false) so liveness stays 200 even under memory pressure.
@@ -162,35 +185,26 @@ private:
             { responder->send(remoted::http::HttpResponse::json(200, R"({"status":"ok","module":"remoted"})")); },
             /*countAgainstBudget=*/false);
 
-        // Dummy /stateless: the gateway runs the full AES-CMAC validation and only calls this
-        // handler once auth succeeds. It acquires a deferred-work slot (503 + Retry-After when the
-        // limit is reached), then -- for now -- just validates and returns 200 without parsing or
-        // ingesting the H/E payload; the slot releases as the handler returns.
-        // TODO (item 4): forward the payload to the downstream service (queue-http.sock,
-        // POST /events/enriched), hold the slot across the async wait, and reply 2xx/4xx/503 from
-        // the downstream response. Also validate the payload's embedded agent id against
-        // AuthenticatedRequest::agentId (AuthError::PayloadAgentMismatch). The 400/401/413
-        // rejections are produced by the gateway.
-        const auto retryAfterSeconds = config.retryAfterSeconds;
-        auto deferredLimiter = m_deferredLimiter;
+        // /stateless: the gateway runs the full AES-CMAC validation and only calls this handler once
+        // auth succeeds; the forwarder then acquires a deferred-work slot (plain 503 when full),
+        // forwards the H/E batch to the engine's event ingress over UDS, and replies from the
+        // downstream result (202 accepted / 400 bad batch / 413 / 503). The payload + byte budget are
+        // freed once the send completes. The 400/401/413 auth rejections are produced by the gateway.
+        // TODO: validate the payload's embedded agent id against AuthenticatedRequest::agentId
+        // (AuthError::PayloadAgentMismatch) -- needs a JSON parser; not done yet.
+        auto* forwarder = m_forwarder.get();
         m_authGateway->addAuthenticatedRoute(
             *m_httpServer,
             remoted::http::Method::Post,
             "/stateless",
-            [deferredLimiter, retryAfterSeconds](std::shared_ptr<const remoted::auth::AuthenticatedRequest>,
-                                                 std::shared_ptr<remoted::http::IHttpResponder> responder)
+            [forwarder, eventsSocketPath](std::shared_ptr<const remoted::auth::AuthenticatedRequest> authReq,
+                                          std::shared_ptr<remoted::http::IHttpResponder> responder)
             {
-                auto slot = deferredLimiter->tryAcquire();
-                if (!slot)
-                {
-                    remoted::http::HttpResponse busy {503, R"({"error":"Service unavailable","code":503})", {}};
-                    busy.headers.emplace_back("Content-Type", "application/json");
-                    busy.headers.emplace_back("Retry-After", std::to_string(retryAfterSeconds));
-                    responder->send(std::move(busy));
-                    return;
-                }
-
-                responder->send(remoted::http::HttpResponse {200, "", {}});
+                forwarder->forward(
+                    std::move(authReq),
+                    std::move(responder),
+                    {eventsSocketPath, remoted::http::Method::Post, "/events/enriched", "application/x-ndjson"},
+                    remoted::downstream::eventsPostProcessor);
             });
 
         m_httpServer->start(config);
@@ -216,6 +230,13 @@ private:
             // install). Leave everything reset and try again next heartbeat.
             LOGFN_WARN(m_logFn, "remoted HTTP server not started yet, will retry: %s", e.what());
             m_httpServer.reset();
+            if (m_downstreamClient)
+            {
+                m_downstreamClient->stop();
+            }
+            m_forwarder.reset();
+            m_downstreamClient.reset();
+            m_deferredLimiter.reset();
             m_authGateway.reset();
             m_keystore.reset();
         }
@@ -261,6 +282,8 @@ private:
     std::shared_ptr<remoted::auth::IAgentKeystore> m_keystore;      ///< Agent AES-key lookup (client.keys).
     std::unique_ptr<remoted::endpoints::AuthGateway> m_authGateway; ///< Auth layer wired onto m_httpServer.
     std::shared_ptr<remoted::downstream::DeferredWorkLimiter> m_deferredLimiter; ///< Bounds parked downstream work.
+    std::shared_ptr<remoted::downstream::AsioUdsHttpClient> m_downstreamClient;  ///< Async UDS client (own io_context).
+    std::unique_ptr<remoted::downstream::DeferredForwarder> m_forwarder; ///< Forwards to the downstream service.
 };
 
 #endif // _REMOTED_MODULE_FACADE_HPP

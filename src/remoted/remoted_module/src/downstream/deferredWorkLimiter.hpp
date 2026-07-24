@@ -31,6 +31,10 @@ namespace remoted::downstream
      *
      * Lock-free (atomics). A capacity of 0 disables the limit (every acquire
      * succeeds) while still tracking the live count for observability.
+     *
+     * Lifetime: a Slot holds a raw pointer back to its limiter, so the limiter must
+     * outlive every outstanding Slot (the facade guarantees this -- it stops the
+     * downstream client, which releases parked slots, before destroying the limiter).
      */
     class DeferredWorkLimiter final
     {

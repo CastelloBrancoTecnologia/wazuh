@@ -233,18 +233,17 @@ namespace remoted::http
                 auto handler = route.handler;
                 const auto method = route.method;
                 const auto countAgainstBudget = route.countAgainstBudget;
-                const auto retryAfter = m_config.retryAfterSeconds;
 
                 requestRouter->add_handler(
                     toRestinioMethod(method),
                     route.path,
-                    [pool, budget, handler, method, countAgainstBudget, retryAfter](
-                        auto request, auto) -> restinio::request_handling_status_t
+                    [pool, budget, handler, method, countAgainstBudget](auto request,
+                                                                        auto) -> restinio::request_handling_status_t
                     {
                         // Reserve the request's payload against the global in-flight budget before
-                        // doing anything else. If it's exhausted, shed load with 503 + Retry-After
-                        // instead of letting the worker-pool queue grow without bound. Routes flagged
-                        // exempt (e.g. the liveness probe) skip the budget entirely.
+                        // doing anything else. If it's exhausted, shed load with a plain 503 (the
+                        // agent runs its own retry/backoff) instead of letting the worker-pool queue
+                        // grow without bound. Routes flagged exempt (e.g. the liveness probe) skip it.
                         InFlightBudget::Reservation reservation;
                         if (countAgainstBudget)
                         {
@@ -253,7 +252,6 @@ namespace remoted::http
                             {
                                 return request->create_response(restinio::status_service_unavailable())
                                     .append_header(restinio::http_field::content_type, "application/json")
-                                    .append_header(restinio::http_field::retry_after, std::to_string(retryAfter))
                                     .set_body(R"({"error":"Service unavailable","code":503})")
                                     .connection_close()
                                     .done();

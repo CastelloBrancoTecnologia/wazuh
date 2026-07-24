@@ -87,29 +87,34 @@ collapse to a **single generic `401`** so a client cannot tell which specific ch
 | Unsupported `protocol-version` | `400` | `Unsupported protocol-version` |
 | Missing / malformed `Authorization`, unknown agent, unusable key, expired or future timestamp, invalid MAC | `401` | `Invalid client authentication` |
 | Body exceeds the auth body limit (10 MiB) | `413` | `Request payload is too large` |
-| Out of capacity: in-flight byte budget exhausted, or too many requests awaiting downstream (+ `Retry-After`) | `503` | `Service unavailable` |
+| Downstream rejected the batch (bad H/E) | `400` | `Invalid event batch` |
+| Out of capacity, or downstream unreachable/errored | `503` | `Service unavailable` |
 | Endpoint handler raised an unexpected error | `500` | `Internal server error` |
 
-> **Planned / not yet implemented:** H/E batch validation (`400 Invalid event batch`) and the
-> check that the payload's `wazuh.agent.id` matches the authenticated `agent-id`
-> (`PayloadAgentMismatch`) are part of the target contract but are **not** performed today, because
-> the endpoint does not parse the payload yet.
+> **Planned / not yet implemented:** the check that the payload's `wazuh.agent.id` matches the
+> authenticated `agent-id` (`PayloadAgentMismatch`) is part of the target contract but is **not**
+> performed today (it needs a JSON parser). The batch itself is validated by the downstream engine,
+> which surfaces a `400`.
 
 Requests larger than the 16 MiB transport cap are dropped at the TLS/HTTP layer (the connection is
 closed) before authentication runs, so they never receive a clean `413`.
 
-The server bounds capacity in two phases and sheds excess load with **`503 Service Unavailable` +
-`Retry-After`** (server-side load-shedding, not per-client rate-limiting; the connection is closed):
-the **in-flight byte budget** bounds total unprocessed payload in memory, and the **deferred-work
-limiter** bounds how many requests are parked awaiting a downstream service. The liveness `GET /` is
-exempt from the byte budget, so it stays `200` under pressure. See the memory settings below.
+The server bounds capacity in two phases and sheds excess load with a plain **`503 Service
+Unavailable`** (server-side load-shedding, not per-client rate-limiting; the connection is closed; no
+`Retry-After` — the agent runs its own retry/backoff): the **in-flight byte budget** bounds total
+unprocessed payload in memory, and the **deferred-work limiter** bounds how many requests are parked
+awaiting the downstream service. The liveness `GET /` is exempt from the byte budget, so it stays
+`200` under pressure. See the memory settings below.
 
 ## Endpoints
 
 - **`GET /`** — unauthenticated health probe. Returns `200` with
   `{"status":"ok","module":"remoted"}`.
-- **`POST /stateless`** — authenticated event ingestion endpoint (see status note above). On a
-  valid signature it returns `200` with an empty body; otherwise it returns the error above.
+- **`POST /stateless`** — authenticated event ingestion. Once the signature is verified, the module
+  forwards the H/E batch to the engine's event ingress over a Unix-domain socket
+  (`POST /events/enriched`) and replies from the downstream result: **`202 Accepted`** (engine
+  enqueued the batch), **`400`** (engine rejected the batch), **`413`**, or **`503`** (out of capacity
+  or the engine is unreachable/errored). Auth failures return the errors above.
 
 The machine-readable contract is published as OpenAPI — see the
 [endpoint reference](stateless-api-reference.html) (source: [`stateless-api.yaml`](stateless-api.yaml)).
@@ -119,9 +124,8 @@ The machine-readable contract is published as OpenAPI — see the
 The transport/TLS settings resolve as **caller value (C-ABI struct) → environment variable →
 built-in default**; `remoted` leaves those C-ABI fields unset today, so in practice they come from
 the environment or the defaults below. The **memory-management / capacity** settings
-(`max_inflight_bytes`, `max_parallel_connections`, `max_deferred_requests`, `retry_after_seconds`)
-are driven by `remoted`'s config struct directly (→ built-in default when unset) and are deliberately
-**not** env-driven.
+(`max_inflight_bytes`, `max_parallel_connections`, `max_deferred_requests`) are driven by `remoted`'s
+config struct directly (→ built-in default when unset) and are deliberately **not** env-driven.
 
 | Setting | Default | Source |
 |---|---|---|
@@ -133,7 +137,6 @@ are driven by `remoted`'s config struct directly (→ built-in default when unse
 | Max in-flight payload bytes (→ `503`) | `256 MiB` | remoted config `max_inflight_bytes` |
 | Max simultaneous connections | `512` | remoted config `max_parallel_connections` |
 | Max deferred requests awaiting downstream (→ `503`) | `256` | remoted config `max_deferred_requests` |
-| `Retry-After` on capacity `503`s (seconds) | `2` | remoted config `retry_after_seconds` |
 | TLS certificate chain | `/etc/remoted-https/server.crt` | env `WAZUH_REMOTED_HTTPS_CERTIFICATE` |
 | TLS private key | `/etc/remoted-https/server.key` | env `WAZUH_REMOTED_HTTPS_PRIVATE_KEY` |
 
@@ -141,8 +144,8 @@ The capacity limits are **layered**: the transport max body size caps a single r
 (RESTinio rejects an oversized `Content-Length` early by closing the connection), the max connections
 caps how many bodies can be read at once (peak ≈ max connections × max body size), the in-flight byte
 budget caps the total accepted-but-unprocessed payload in memory, and the deferred-request limiter
-caps how many requests are parked awaiting a downstream service. Exhausting either budget → `503` +
-`Retry-After` (the liveness `GET /` is exempt from the byte budget).
+caps how many requests are parked awaiting a downstream service. Exhausting either budget → a plain
+`503` (the agent retries; the liveness `GET /` is exempt from the byte budget).
 
 > There is no `ossec.conf` (`<remote>`) setting for the HTTPS listener yet: the memory limits are
 > set by `remoted` in `secure.c`, while the transport/TLS knobs come from the environment variables

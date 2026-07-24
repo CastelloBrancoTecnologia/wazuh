@@ -60,7 +60,6 @@ extern "C"
         long long max_inflight_bytes; ///< Max in-flight request payload bytes; 503 over it (<=0 -> module default).
         int max_parallel_connections; ///< HTTPS max simultaneous connections (<=0 -> module default).
         int max_deferred_requests; ///< Max requests parked awaiting a downstream service; 503 over it (<=0 -> default).
-        int retry_after_seconds;   ///< Retry-After (seconds) sent with capacity 503s (<=0 -> module default).
     } remoted_module_config_t;
 
     /**

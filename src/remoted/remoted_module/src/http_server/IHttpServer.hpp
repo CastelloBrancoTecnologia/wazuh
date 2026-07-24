@@ -126,8 +126,6 @@ namespace remoted::http
         std::size_t maxInFlightBytes {256U * 1024U * 1024U};
         /// Max simultaneous TCP connections (bounds the read-phase peak: maxParallelConnections * maxBodySize).
         std::size_t maxParallelConnections {512};
-        /// Retry-After value (seconds) sent with capacity-shedding 503 responses.
-        unsigned int retryAfterSeconds {2};
     };
 
     /**

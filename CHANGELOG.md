@@ -15,7 +15,10 @@
 - Added byte-based capacity limits to wazuh-manager-remoted. ([#37052](https://github.com/wazuh/wazuh/issues/37052))
 - Added default API role mappings for the indexer users wazuh-admin, wazuh-readonly and wazuh-demo. ([#37706](https://github.com/wazuh/wazuh/issues/37706))
 - Added a C++ worker-module bridge in `wazuh-manager-remoted`, letting the daemon launch a configurable C++ thread through a direct-linked `extern "C"` boundary.
-- Added memory backpressure to the `wazuh-manager-remoted` HTTPS server: a configurable global in-flight request-payload byte budget that sheds excess load with `429 Too Many Requests` instead of queueing it, plus a bounded max-connections limit; requests now flow through the pipeline as a shared reference whose lifetime restores the budget. ([#37732](https://github.com/wazuh/wazuh/issues/37732))
+- Added memory backpressure to the `wazuh-manager-remoted` HTTPS server: a configurable global in-flight request-payload byte budget that sheds excess load with `503 Service Unavailable` instead of queueing it, plus a bounded max-connections limit; requests now flow through the pipeline as a shared reference whose lifetime restores the budget. ([#37732](https://github.com/wazuh/wazuh/issues/37732))
+- Optimized `wazuh-manager-remoted` HTTPS memory: the request payload is now held as a single copy (the auth middleware streams the AES-CMAC without buffering and hands endpoints a zero-copy view), and a handler can release the payload and its byte budget early while keeping the responder open to reply once a downstream service answers. ([#37732](https://github.com/wazuh/wazuh/issues/37732))
+- Exempted the `wazuh-manager-remoted` liveness `GET /` probe from the in-flight byte budget, and added a limiter for requests awaiting a downstream service (also shedding with `503 Service Unavailable`); capacity `503`s carry no `Retry-After`, leaving retry/backoff to the agent. ([#37732](https://github.com/wazuh/wazuh/issues/37732))
+- Added deferred event forwarding to `wazuh-manager-remoted`: `POST /stateless` now forwards the authenticated H/E batch to the engine's event ingress over a Unix-domain socket (async, zero-copy, freeing the payload once sent) and replies from the downstream result (`202`/`400`/`413`/`503`). ([#37732](https://github.com/wazuh/wazuh/issues/37732))
 
 #### Changed
 

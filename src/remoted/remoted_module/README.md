@@ -22,15 +22,16 @@ remoted_module/
 │   ├── remotedModuleFacade.hpp     # worker thread + lifecycle; owns the HTTP server + auth + endpoints
 │   ├── auth/                       # ns remoted::auth — framework-agnostic AES-CMAC auth (see below)
 │   ├── http_server/                # ns remoted::http — transport-agnostic HTTP(S) sub-layer (see below)
-│   └── endpoints/                  # ns remoted::endpoints — endpoint contract + auth gateway (see below)
+│   ├── endpoints/                  # ns remoted::endpoints — endpoint contract + auth gateway (see below)
+│   └── downstream/                 # ns remoted::downstream — async UDS forwarding + limiter (see below)
 ├── test/unit/                      # GoogleTest tests (C-ABI black-box + HTTP server + auth + gateway)
 └── tools/
     └── send_stateless.py           # CLI to sign + POST /stateless for manual/E2E testing (see below)
 ```
 
 Each internal concern is a folder under `src/` (namespaced, PRIVATE, reachable by prefix —
-`"auth/...`", `"http_server/...`", `"endpoints/...`" — since `src/` is on the include path). New
-endpoints get their own folder under `src/endpoints/<name>/`.
+`"auth/...`", `"http_server/...`", `"endpoints/...`", `"downstream/...`" — since `src/` is on the
+include path). New endpoints get their own folder under `src/endpoints/<name>/`.
 
 ## HTTP(S) server sub-layer (`src/http_server/`)
 
@@ -42,7 +43,7 @@ without touching any registered endpoint.
 src/http_server/
 ├── IHttpServer.hpp          # neutral interface + types (Method/HttpRequest/HttpResponse/
 │                            #   IHttpResponder/HttpServerConfig). No transport types leak here.
-├── inFlightBudget.hpp       # global in-flight byte budget + RAII Reservation (backpressure/429)
+├── inFlightBudget.hpp       # global in-flight byte budget + RAII Reservation (backpressure/503)
 ├── httpServerConfig.hpp/.cpp# buildHttpServerConfig(): C-ABI struct -> HttpServerConfig (+ fallbacks)
 ├── httpServerFactory.hpp    # makeHttpServer() -> the single transport swap point
 └── RestinioHttpServer.hpp/.cpp # RESTinio + OpenSSL implementation (PImpl hides RESTinio in the .cpp)
@@ -56,13 +57,13 @@ src/http_server/
   request and responder, offload the blocking work, and call `responder->send(...)` later from any
   thread. The request is a `shared_ptr<const>` so it can travel across deferred pipeline stages;
   keeping it alive keeps its in-flight byte reservation charged (see below).
-- **Memory management (layered):** the worker-pool queue is unbounded on its own, so three layers
+- **Memory management (layered):** the worker-pool queue is unbounded on its own, so four layers
   bound memory:
     1. **In-flight byte budget** — the transport reserves each request's payload (`body + a small
        per-request overhead`) against a global budget *before* handing it to the worker pool. When
-       the budget is exhausted the request is shed with **`503 Service Unavailable` + `Retry-After`**
-       (server-capacity load-shedding, not per-client rate-limiting) instead of queueing, giving the
-       backpressure the raw asio pool lacks. The reservation is an RAII token living in the request's
+       the budget is exhausted the request is shed with a plain **`503 Service Unavailable`**
+       (server-capacity load-shedding, not per-client rate-limiting; no `Retry-After` — the agent
+       runs its own retry/backoff) instead of queueing, giving the backpressure the raw asio pool lacks. The reservation is an RAII token living in the request's
        shared context alongside the single payload copy; it is released the instant the context's
        last owner drops it. The **handler controls that**: dropping the request shared_ptr (or calling
        `AuthenticatedRequest::payload.release()`) frees the payload buffer AND the reservation together
@@ -80,8 +81,8 @@ src/http_server/
     4. **Deferred-work limiter** (`max_deferred_requests`) — a **count**-based sibling of the byte
        budget (`downstream/deferredWorkLimiter.hpp`) that bounds how many requests are **parked
        awaiting a downstream service**. A `Slot` is acquired before forwarding and held (RAII) until
-       the reply is sent; when full, the endpoint sheds with the same **`503 + Retry-After`**. This is
-       the second phase of a two-phase backpressure: the byte budget covers *receive + send* (and is
+       the reply is sent; when full, the forwarder sheds with the same plain **`503`**. This is the
+       second phase of a two-phase backpressure: the byte budget covers *receive + send* (and is
        released once the payload has been sent), the deferred limiter covers *the wait*.
 - **Single-copy payload + early release:** the payload is copied exactly **once** — into the shared
   `RequestContext`. RESTinio's original buffer is freed on the I/O thread right after (the responder
@@ -97,8 +98,8 @@ src/http_server/
   > bounds that phase.
 - **Configuration** (via the C-ABI struct; each numeric field falls back to a built-in default when
   `<=0`): `port`, `certificate_path`, `private_key_path`, `io_threads`, `http_worker_threads`,
-  `max_inflight_bytes` (bytes; default 256 MiB), `max_parallel_connections` (default 512),
-  `max_deferred_requests` (default 256) and `retry_after_seconds` (default 2). The
+  `max_inflight_bytes` (bytes; default 256 MiB), `max_parallel_connections` (default 512) and
+  `max_deferred_requests` (default 256). The
   memory-management fields come from remoted's config **only** — deliberately not env-driven.
   The transport clamps the budget up to at least one max-size request so a too-small value can't
   reject everything.
@@ -135,39 +136,182 @@ src/endpoints/
   async route whose worker-thread body runs the full validation (`beginSession → update → finish`,
   always synchronous — AES-CMAC over CPU, off the I/O threads), maps any `AuthError` through
   `publicErrorFor()` to the client status/message on failure, and on success calls the handler with
-  the verified `AuthenticatedRequest` and the responder. The facade registers a **dummy
-  `POST /stateless`** this way: it acquires a deferred-work slot (`503 + Retry-After` when full),
-  then validates the request (auth only) and answers `200` **without** parsing the H/E payload or
-  ingesting anything; `400`/`401`/`413` come straight from the gateway.
+  the verified `AuthenticatedRequest` and the responder. The facade registers **`POST /stateless`**
+  this way: once auth succeeds it forwards the H/E batch to the engine over UDS (see *Deferred
+  forwarding*) and replies from the downstream result (`202`/`400`/`413`/`503`); `400`/`401`/`413`
+  auth rejections come straight from the gateway.
 - **Handler exceptions → 500:** if an endpoint handler throws, the gateway catches it, logs a
   warning and answers `500` (`{"error":"Internal server error","code":500}`), so an exception never
   escapes onto the worker-pool thread (which would `std::terminate`). The responder's send-once
   guarantee makes the 500 a no-op if the handler had already replied.
 
-## Planned: deferred forwarding (async UDS) — `src/downstream/`
+## Deferred forwarding (async UDS) — `src/downstream/`
 
-Several endpoints will process a request, forward it to another service over a Unix-domain HTTP
-socket, and reply to the agent once that service answers. The confirmed first target is the engine's
-event ingress — `queue/sockets/queue-http.sock`, `POST /events/enriched` (HTTP over UDS; replies
-`200` accepted / `400` bad batch / `500` orchestrator down) — and a `/stateless` body already **is**
-the H/E batch it expects, so the forwarder is near pass-through with auth in front.
+Endpoints process a request, forward it to another service over a Unix-domain HTTP socket, and reply
+to the agent once that service answers. First target: the engine's event ingress —
+`queue/sockets/queue-http.sock`, `POST /events/enriched` (HTTP over UDS; replies `200` accepted /
+`400` bad batch / `500` orchestrator down) — and a `/stateless` body already **is** the H/E batch it
+expects, so the forwarder is near pass-through with auth in front.
 
-Only `deferredWorkLimiter.hpp` exists today; the rest is designed but not yet implemented:
+```
+src/downstream/
+├── deferredWorkLimiter.hpp   # count-based RAII limiter (parked-request cap; see Memory management)
+├── downstreamConfig.hpp      # v1 defaults: events socket, connect/response timeouts, io/post threads
+├── IDownstreamClient.hpp     # async forward interface + DTOs (DownstreamRequest/Response/Error)
+├── asioUdsHttpClient.hpp/.cpp# standalone-Asio impl (UDS connect-per-request) + llhttp response parse
+└── deferredForwarder.hpp/.cpp# limiter + client + per-endpoint post-processing pool orchestration
+```
 
-- **`IDownstreamClient`** (interface) — `sendAsync(request, bodyKeepAlive, onComplete)`. Chosen tech:
-  **async on standalone Asio** (`asio::local::stream_protocol`), request framed by hand, response
-  parsed with the vendored **llhttp**. It is the only option that (a) frees the payload the moment the
-  **send** completes (not the round-trip), (b) parks **no** thread per in-flight request (one small
-  `io_context` serves thousands), and (c) sends **zero-copy** from our single buffer. The client holds
-  `bodyKeepAlive` only until the write completes, then drops it → the payload + byte budget are freed.
-- **`DeferredForwarder`** — acquires a `DeferredWorkLimiter::Slot` (→ `503 + Retry-After` when full),
-  calls the client, and on completion maps the downstream result to the client response via a
-  per-endpoint mapper, then replies and releases the slot. Default mapper: send/connect/timeout →
-  `503 + Retry-After`; downstream `2xx` → `202 Accepted`; `4xx` → `4xx` (neutral body); `5xx` →
-  `503 + Retry-After`.
-- **Lifecycle**: the async client owns its own `io_context` + thread(s) (RESTinio keeps its loop
-  private), started/stopped with the module. The builder-only responder is thread-safe, so the reply
-  is delivered from the client's completion thread.
+- **`IDownstreamClient::sendAsync(request, bodyKeepAlive, onComplete)`** — the `AsioUdsHttpClient`
+  holds `bodyKeepAlive` only until the **send** completes, then drops it → the payload + byte budget
+  are freed at send time (not the round-trip). Async on standalone Asio (`asio::local::stream_protocol`,
+  connect-per-request, `Connection: close`), request framed by hand, response parsed with the vendored
+  **llhttp**; sends **zero-copy** from our single buffer and parks **no** thread per in-flight request
+  (one small `io_context` serves many). Connect/response timeouts → `DownstreamError::Timeout`.
+- **`DeferredForwarder::forward(req, responder, target, postProcess)`** — acquires a
+  `DeferredWorkLimiter::Slot` (plain `503` when full; the agent retries), sends via the client, and on
+  completion **offloads** the per-endpoint `PostProcessor` onto its own pool (so the client's I/O
+  threads stay free), which builds and delivers the reply, then releases the slot. `DownstreamTarget`
+  carries the `socketPath`, so one forwarder serves **many endpoints and many sockets**.
+- **`eventsPostProcessor`** (default for `/stateless`): send/connect/timeout → **503**; downstream
+  `2xx` → **202 Accepted**; `400` → **400** (neutral body); `413` → **413**; `5xx`/other → **503**.
+  A `PostProcessor` may be non-trivial (inspect the downstream body, apply business logic).
+- **Lifecycle**: the client owns its own `io_context` + thread(s) (RESTinio keeps its loop private);
+  the forwarder owns the post-processing pool. The builder-only responder is thread-safe, so the reply
+  is delivered from the post-processing thread. On stop the facade stops the client **before**
+  destroying the forwarder/limiter (so no completion posts to a gone pool, and no `Slot` outlives its
+  limiter).
+
+## Request lifecycle example — a `POST /stateless`, end to end
+
+How a payload flows, which threads/queues it crosses, and how `IDownstreamClient`, `AsioUdsHttpClient`
+and `DeferredForwarder` interact. A `/stateless` request crosses **four execution contexts**; each hop
+between them is an `asio::post(...)` — i.e. a queue.
+
+| # | Context | Threads (config) | What runs there |
+|---|---|---|---|
+| **A** | RESTinio I/O threads | `io_threads` (2) | accept + TLS + read/write HTTP |
+| **B** | Transport worker pool (`asio::thread_pool`) | `http_worker_threads` (4) | AES-CMAC auth + the endpoint handler (incl. `forward()`) |
+| **C** | Downstream client `io_context` (`AsioUdsHttpClient`) | `DownstreamConfig::ioThreads` (1) | async UDS socket I/O + llhttp response parse |
+| **D** | Post-processing pool (`DeferredForwarder`) | `DownstreamConfig::postProcessThreads` (4) | the per-endpoint `PostProcessor` + `responder->send()` |
+
+### End-to-end flow
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Ag as Agent
+    participant A as RESTinio IO threads A
+    participant B as Worker pool B
+    participant F as DeferredForwarder
+    participant C as UDS client io_context C
+    participant D as Post-proc pool D
+    participant E as Engine
+
+    Ag->>A: TLS + POST /stateless (H/E batch)
+    Note over A: tryReserve(byte budget) — plain 503 if full<br/>makeHttpRequest() = SINGLE copy into RequestContext<br/>create_response() builder; drop RESTinio's buffer
+    A->>B: asio::post (worker queue)
+    Note over A: return request_accepted() — I/O thread free
+    Note over B: AES-CMAC verify (beginSession→update→finish)<br/>build AuthenticatedRequest (payload = view + keep-alive)
+    B->>F: forward(authReq, responder, target, mapper)
+    Note over F: limiter.tryAcquire() — plain 503 if full
+    F->>C: client.sendAsync(req, keepAlive = authReq, onComplete)
+    Note over B: forward() returns — worker thread free
+    Note over C: async_connect → async_write(head + body view)
+    Note over C: write done → drop keep-alive<br/>⇒ payload buffer + byte budget FREED (at send)
+    C->>E: POST /events/enriched (zero-copy body)
+    E-->>C: 200 / 400 / 500
+    Note over C: async_read → llhttp parse → finish() (once)
+    C->>D: asio::post (post-proc queue)
+    Note over D: eventsPostProcessor → 202 / 400 / 413 / 503<br/>responder->send(); Slot released
+    D->>A: builder.done() schedules the write on the connection strand
+    A-->>Ag: HTTP response
+```
+
+### Step by step
+
+1. **[A] Ingress.** RESTinio accepts the TLS connection and reads the full request into its own buffer
+   (bounded by `max_body_size` and `max_parallel_connections`). The route handler runs on the I/O
+   thread: it reserves the payload against the **byte budget** (plain `503` if exhausted), copies the
+   body **once** into a shared `RequestContext` (with its `Reservation`), builds a `RestinioResponder`
+   (`create_response()` moves the connection into a builder), and **drops the RESTinio handle** — freeing
+   RESTinio's original buffer here. Then it `asio::post`s to the worker pool and returns immediately.
+2. **[B] Auth + handler.** A worker thread runs the `AuthGateway` wrapper: full AES-CMAC verification
+   (synchronous — CPU, off the I/O threads). On failure it replies `400`/`401`/`413`. On success it
+   builds an `AuthenticatedRequest` whose `payload` is a **zero-copy view** into the single buffer plus
+   a keep-alive to the context, and calls the `/stateless` handler, which calls
+   `DeferredForwarder::forward(...)`.
+3. **[B] forward().** Acquires a `DeferredWorkLimiter` slot (plain `503` if full), then
+   `client->sendAsync(dreq, keepAlive = std::move(authReq), completion)`. `forward()` returns and the
+   **worker thread is free** — the request is now in flight holding only the byte reservation (via the
+   keep-alive), the deferred slot, and the responder builder.
+4. **[C] Async UDS.** `AsioUdsHttpClient` runs a per-request `Session` (its own strand) on the client
+   `io_context`: connect → `async_write(head + body view)` (zero-copy). **On write-complete it drops
+   the keep-alive** → the context (single body copy) and its `Reservation` are destroyed → the
+   **byte budget is freed at send time**. Then it reads and parses the response with llhttp and calls
+   the completion (once).
+5. **[C]→[D] Completion.** The completion does **not** post-process on the I/O thread; it `asio::post`s
+   to the **post-processing pool**, keeping the client's I/O threads free for other in-flight requests.
+6. **[D] Reply.** A post-pool thread runs `eventsPostProcessor` (maps the downstream result to
+   `202`/`400`/`413`/`503`) and calls `responder->send(...)`; the builder's `done()` marshals the write
+   back onto the RESTinio connection strand ([A]), which writes the reply to the agent. Destroying the
+   task **releases the deferred slot**.
+
+### Who does what
+
+```mermaid
+flowchart TD
+    facade["RemotedModuleFacade<br/>(owns everything; lifecycle)"]
+    gw["AuthGateway<br/>(AES-CMAC)"]
+    fwd["DeferredForwarder<br/>(owns post-proc pool)"]
+    lim["DeferredWorkLimiter<br/>(slot cap → 503)"]
+    cli["AsioUdsHttpClient : IDownstreamClient<br/>(owns io_context + threads)"]
+
+    facade -->|owns| gw
+    facade -->|owns| fwd
+    facade -->|owns| lim
+    facade -->|owns| cli
+    gw -->|"/stateless handler calls"| fwd
+    fwd -->|tryAcquire slot| lim
+    fwd -->|sendAsync| cli
+    cli -->|"onComplete → post-proc pool"| fwd
+```
+
+- **`IDownstreamClient`** — the interface / mock seam. Its contract: `sendAsync` drops `bodyKeepAlive`
+  when the **send** completes and invokes `onComplete` **exactly once**. `DeferredForwarder` depends
+  only on this interface.
+- **`AsioUdsHttpClient`** — the async I/O engine (context C). Owns the `io_context` + thread(s); per
+  request drives a `Session` state machine (connect → write → read → llhttp parse → timeouts) on its
+  own strand, holding itself alive via a `shared_ptr` through the callback chain. It is the component
+  that frees the payload at write-complete.
+- **`DeferredForwarder`** — the orchestrator / glue between the endpoint handler and the client. Gates
+  the limiter (503 when full), calls the client, and offloads the per-endpoint `PostProcessor` to its
+  own pool (context D) to build the reply and release the slot. Owns the post-processing pool.
+
+### What each resource costs and for how long
+
+| Resource | Acquired at | Released at | Held during |
+|---|---|---|---|
+| **Single payload copy** (`RequestContext` body) | [A] `makeHttpRequest` | [C] **write-complete** | worker queue + auth + forward + connect + write |
+| **Byte-budget reservation** | [A] `tryReserve` | with the buffer (same context) | same as above |
+| **Deferred-work slot** | [B] `forward()` | [D] after the reply (post-task destroyed) | connect + write + **downstream wait** + post-process |
+| **Responder** (builder) | [A] | after `send()` in [D] | the whole trip (thread-safe, send-once) |
+
+Two complementary backpressure phases: the **byte budget** bounds *receive→send* (released at send),
+the **deferred limiter** bounds *the wait for the downstream*.
+
+### Notes
+
+- **RESTinio's buffer is freed early** (step 1, on the I/O thread), before queueing to the worker pool
+  — so while the request waits in the worker queue only **our** single copy exists.
+- **`forward()` never blocks**: it returns as soon as it hands off to the client; no worker/`io_context`
+  thread is parked waiting for the downstream (the client's `io_context` multiplexes many in-flight
+  requests without a thread each).
+- **The `AuthenticatedRequest` metadata (`agentId`, …) is freed at send too** (it *is* the keep-alive).
+  `eventsPostProcessor` doesn't need it; a future post-processor that does must copy it out **before**
+  `forward()` (capture it in the `PostProcessor` closure).
+- **`send()` is cross-thread safe**: it is called from a post-pool thread [D]; the builder marshals the
+  actual socket write onto the RESTinio connection strand [A].
 
 ## Agent<->manager auth middleware (`src/auth/`)
 
@@ -226,7 +370,10 @@ Unit tests (built when `UNIT_TEST` is enabled) live in `test/unit/`: `remotedMod
 resolution + responder contract incl. a shared request surviving a deferred handler),
 `inFlightBudget_test.cpp` (reserve/release accounting, exhaustion, RAII move-once, disabled mode,
 concurrency), `deferredWorkLimiter_test.cpp` (count-based limiter: acquire-to-capacity, RAII/move
-release, disabled mode, concurrency), `payload_test.cpp` (zero-copy `Payload`: view validity,
+release, disabled mode, concurrency), `deferredForwarder_test.cpp` (mock client: slot-full→503,
+target/body forwarded, result mapping 202/400/413/503, custom post-processor, keep-alive release),
+`asioUdsHttpClient_test.cpp` (in-process UDS stub: response parse, connect/timeout errors, keep-alive),
+`payload_test.cpp` (zero-copy `Payload`: view validity,
 keep-alive pinning, explicit `release()` + RAII), `authGateway_test.cpp` (gateway: 400/401 paths, valid-auth success + payload
 view, payload outliving dispatch + release keeping metadata, handler-exception → 500), plus the auth
 core `cmac_test.cpp`, `authMiddleware_test.cpp`, `keystore_test.cpp`.
