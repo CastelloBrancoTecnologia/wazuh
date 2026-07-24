@@ -25,14 +25,14 @@ per-agent **AES-CMAC** signature derived from the agent's pre-shared key.
 ## Transport and TLS
 
 - **Bind address / port:** `127.0.0.1:9443` by default.
-- **TLS:** minimum version TLS 1.2; the server loads a PEM certificate chain and private key and
+- **TLS:** minimum version TLS 1.3; the server loads a PEM certificate chain and private key and
   verifies that the key matches the certificate.
 - **Certificate paths (evaluated after `remoted` enters its chroot):**
   `/etc/remoted-https/server.crt` and `/etc/remoted-https/server.key` — i.e. host paths
   `/var/wazuh-manager/etc/remoted-https/server.{crt,key}`. The private key must be readable by the
   `wazuh` user that `remoted` runs as.
 - **Message limits (fixed):** max URL 2048 B, max header name 256 B, max header value 8192 B, max
-  64 header fields, and a transport body cap of 16 MiB. Handshake/read timeouts are 10 s, request
+  64 header fields, and a transport body cap of 50 MiB. Handshake/read timeouts are 10 s, request
   timeout 30 s.
 
 Generate a self-signed certificate for testing:
@@ -94,7 +94,7 @@ collapse to a **single generic `401`** so a client cannot tell which specific ch
 > (`PayloadAgentMismatch`) are part of the target contract but are **not** performed today, because
 > the endpoint does not parse the payload yet.
 
-Requests larger than the 16 MiB transport cap are dropped at the TLS/HTTP layer (the connection is
+Requests larger than the 50 MiB transport cap are dropped at the TLS/HTTP layer (the connection is
 closed) before authentication runs, so they never receive a clean `413`.
 
 ## Endpoints
@@ -109,22 +109,27 @@ The machine-readable contract is published as OpenAPI — see the
 
 ## Configuration
 
-All settings resolve as **caller value (C-ABI struct) → environment variable → built-in default**.
-`remoted` currently leaves the C-ABI fields unset, so in practice values come from the environment
-or the defaults below.
+All settings resolve as **`ossec.conf` (`<remote><https>`) → environment variable → built-in
+default**. See [Configuration Reference — HTTPS Configuration](configuration.html#https-configuration)
+for the full `<https>` tag reference and examples (including mutual TLS).
+Threading (`io_threads`, `http_worker_threads`) is not exposed in `<https>` and remains
+environment/default-only.
 
-| Setting | Default | Environment override |
-|---|---|---|
-| Bind address | `127.0.0.1` | `WAZUH_REMOTED_HTTPS_ADDRESS` |
-| Port | `9443` | `WAZUH_REMOTED_HTTPS_PORT` |
-| I/O threads | `2` | `WAZUH_REMOTED_HTTPS_IO_THREADS` |
-| Handler worker threads | `4` | `WAZUH_REMOTED_HTTPS_WORKER_THREADS` |
-| Transport max body size | `16 MiB` | `WAZUH_REMOTED_HTTPS_MAX_BODY_SIZE` |
-| TLS certificate chain | `/etc/remoted-https/server.crt` | `WAZUH_REMOTED_HTTPS_CERTIFICATE` |
-| TLS private key | `/etc/remoted-https/server.key` | `WAZUH_REMOTED_HTTPS_PRIVATE_KEY` |
+| Setting | `<https>` tag | Default | Environment override |
+|---|---|---|---|
+| Bind address | `bind_addr` | `127.0.0.1` | `WAZUH_REMOTED_HTTPS_ADDRESS` |
+| Port | `port` | `9443` | `WAZUH_REMOTED_HTTPS_PORT` |
+| I/O threads | — | `2` | `WAZUH_REMOTED_HTTPS_IO_THREADS` |
+| Handler worker threads | — | `4` | `WAZUH_REMOTED_HTTPS_WORKER_THREADS` |
+| Transport max body size | `max_body_size` | `50 MiB` | `WAZUH_REMOTED_HTTPS_MAX_BODY_SIZE` |
+| TLS certificate chain | `certificate` | `/etc/remoted-https/server.crt` | `WAZUH_REMOTED_HTTPS_CERTIFICATE` |
+| TLS private key | `key` | `/etc/remoted-https/server.key` | `WAZUH_REMOTED_HTTPS_PRIVATE_KEY` |
+| Client CA bundle | `ca` | none (client-cert verification disabled) | `WAZUH_REMOTED_HTTPS_CA` |
+| Client verification mode | `verification_mode` | `none` | `WAZUH_REMOTED_HTTPS_VERIFICATION_MODE` |
+| TLS cipher list | `ciphers` | library default | `WAZUH_REMOTED_HTTPS_CIPHERS` |
 
-> There is no `ossec.conf` (`<remote>`) setting for the HTTPS listener yet; configuration is
-> limited to the environment variables above and the certificate files on disk.
+> There is no `enabled` toggle: the listener always attempts to start and self-gates on the
+> presence of a valid certificate/key, same as before this configuration surface existed.
 
 ## Testing
 
