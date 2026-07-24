@@ -300,9 +300,33 @@ void HandleSecure()
         rm_config.worker_threads = worker_pool;
         rm_config.queue_size = (int)logr.queue_size;
         // rm_config.port is the HTTPS listening port, unrelated to logr.port (remoted's
-        // own classic TCP/UDP port, already bound by the time we get here). Left at 0
-        // so the module falls back to WAZUH_REMOTED_HTTPS_PORT/its own default.
+        // own classic TCP/UDP port, already bound by the time we get here). Populated
+        // from <remote><https> when configured; otherwise left at 0 so the module falls
+        // back to WAZUH_REMOTED_HTTPS_PORT/its own default.
+        rm_config.port = logr.https.port;
         rm_config.worker_node = logr.worker_node;
+        rm_config.verification_mode = logr.https.verification_mode;
+        rm_config.max_body_size = logr.https.max_body_size;
+
+        if (logr.https.bind_addr) {
+            snprintf(rm_config.bind_address, sizeof(rm_config.bind_address), "%s", logr.https.bind_addr);
+        }
+
+        if (logr.https.certificate) {
+            snprintf(rm_config.certificate_path, sizeof(rm_config.certificate_path), "%s", logr.https.certificate);
+        }
+
+        if (logr.https.key) {
+            snprintf(rm_config.private_key_path, sizeof(rm_config.private_key_path), "%s", logr.https.key);
+        }
+
+        if (logr.https.ca) {
+            snprintf(rm_config.ca_path, sizeof(rm_config.ca_path), "%s", logr.https.ca);
+        }
+
+        if (logr.https.ciphers) {
+            snprintf(rm_config.ciphers, sizeof(rm_config.ciphers), "%s", logr.https.ciphers);
+        }
 
         char *rm_cluster_name = get_cluster_name();
         if (rm_cluster_name) {
